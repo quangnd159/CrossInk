@@ -4,28 +4,54 @@ This fork is set up for learning Mandarin by reading: tap through a Chinese
 book a word at a time, see pinyin, meanings and HSK level, and save the words
 you want to study into a file you can import into Anki.
 
-## Quick start with the release bundle
+## Quick start with the release downloads
 
-Each [release](https://github.com/quangnd159/CrossInk/releases) has a ready-made
-SD bundle: `crossink-chinese-sdcard-vi-*.zip` (Chinese–Vietnamese) or
-`crossink-chinese-sdcard-en-*.zip` (Chinese–English). Unzip it and copy each item
-into the matching place on the card, creating any folder the card does not have
-yet:
+Each [release](https://github.com/quangnd159/CrossInk/releases) has the
+dictionary and the fonts as separate downloads:
+
+| Download | What it is |
+| --- | --- |
+| `crossink-dict-zh-en-*.zip` | Chinese–English dictionary for CrossInk |
+| `crossink-dict-zh-vi-*.zip` | Chinese–Vietnamese dictionary for CrossInk |
+| `crossink-chinese-sdcard-*.zip` | Chinese reading font, Chinese menus and UI Font |
+| `stardict-zh-en-*.zip`, `stardict-zh-vi-*.zip` | The same dictionaries in StarDict format, for other firmware and apps |
+
+Pick one dictionary. Unzip it and copy its `dictionaries/zh` folder into
+`dictionaries/` on the card, creating that folder if the card does not have it.
+That is all lookups need.
+
+For the font and menus, unzip the SD bundle and copy each item into the
+matching place on the card:
 
 | In the zip | Copy into, on the card |
 | --- | --- |
-| `dictionaries/zh` | `dictionaries/` |
 | `fonts/NotoSansSC` | `fonts/` |
 | `.crosspoint/languages/chinese-simplified.yaml` | `.crosspoint/languages/` |
 | `.crosspoint/languages/fonts/Noto Sans SC` | `.crosspoint/languages/fonts/` |
-
-Only the dictionary is needed for lookups; the rest are the reading font, the
-Chinese menus and the UI Font described below.
 
 Do not drag the whole `.crosspoint` or `fonts` folder onto the card. On a Mac,
 Finder offers to Replace the card's folder, which deletes your settings, reading
 progress and fonts. `.crosspoint` is hidden; show it with Cmd+Shift+. in Finder,
 or View > Show > Hidden items in Windows File Explorer.
+
+### StarDict format (Xteink Licorice, KOReader)
+
+`stardict-zh-*.zip` holds a standard StarDict dictionary (`.ifo`, `.idx`,
+`.dict`) with the same entries: pinyin (and Hán-Việt), HSK level and meanings,
+under both simplified and traditional forms, with proper names merged in.
+
+- **Xteink stock firmware (XTOS Licorice) on the X4 Pro**: install the
+  [Dictionary mini app](https://github.com/omer-faruq-xteink/touch-licorice-apps),
+  give the zip to its
+  [converter page](https://omer-faruq-xteink.github.io/touch-licorice-apps/tools/dictionary/)
+  (or run its `stardict2shards.py` on the `crossink-zh-*` folder), and copy
+  the output into `XTApps/dict/files/` on the card in USB mode. The English
+  pack converts to 100 files and the Vietnamese one to 127, within the app's
+  512-file limit.
+- **KOReader**: copy the `crossink-zh-*` folder into `koreader/data/dict/`.
+- **CrossInk**: the StarDict copy works as a regular dictionary in
+  `dictionaries/`, but the `crossink-dict-zh-*` pack is better for Chinese
+  books: it splits sentences into words and offers Save Word.
 
 ## What you need on the SD card
 
@@ -126,7 +152,8 @@ python3 tools/dict_convert/convert_jmdict.py --lang zh \
 python3 scripts/gen_dict_spx.py out/zh
 ```
 
-Copy the `out/zh` folder to the card as `/dictionaries/zh/`. `--split-names`
+Copy the `out/zh` folder to the card as `/dictionaries/zh/`, or package it as
+the release does (see [Packaging a release](#packaging-a-release)). `--split-names`
 moves proper nouns into a separate names dictionary so they do not crowd out
 ordinary words. The pack is about 18 MB, and every entry is indexed under both
 its simplified and traditional form, so it also works for traditional books.
@@ -157,6 +184,23 @@ python3 scripts/gen_dict_spx.py out/zh
 ```
 
 It goes in the same `/dictionaries/zh/` folder, in place of the English pack.
+
+### Packaging a release
+
+`scripts/package_chinese_assets.py` builds the release downloads. For each
+dictionary pack it writes the CrossInk zip and the StarDict zip; the `sdcard`
+command writes the font and menu bundle, without a dictionary:
+
+```sh
+python3 scripts/package_chinese_assets.py dictionary --variant en \
+  --pack out/zh --version 1.6.1.7 --output-dir release/
+python3 scripts/package_chinese_assets.py dictionary --variant vi \
+  --pack out/zh-vi --version 1.6.1.7 --output-dir release/
+python3 scripts/package_chinese_assets.py sdcard --version 1.6.1.7 \
+  --fonts path/to/fonts/NotoSansSC --ui-font NotoSansSC-UI.ttf --output-dir release/
+```
+
+License notices for the zips live in `tools/dict_convert/licenses/`.
 
 The pack format and converter come from
 [Matcha Reader](https://github.com/eszter007/matcha-reader) (MIT), so packs built

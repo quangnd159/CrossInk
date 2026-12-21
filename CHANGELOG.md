@@ -1,3 +1,13 @@
+## [Unreleased] (Mandarin learner fork)
+
+### Changed
+
+- The Chinese dictionaries are now separate downloads, `crossink-dict-zh-en-*.zip` and `crossink-dict-zh-vi-*.zip`, instead of being inside the font and menu bundle. The bundle, now one file named `crossink-chinese-sdcard-*.zip`, holds only the Chinese reading font, menus and UI Font.
+
+### Added
+
+- Each dictionary also comes in StarDict format (`stardict-zh-en-*.zip`, `stardict-zh-vi-*.zip`), for Xteink's stock Licorice firmware (through the Dictionary mini app), KOReader, GoldenDict, and CrossInk's own StarDict lookup.
+
 ## [1.6.1.6] - 2026-10-27 (Mandarin learner fork)
 
 ### Changed

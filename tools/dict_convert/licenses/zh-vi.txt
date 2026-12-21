@@ -1,0 +1,17 @@
+This Chinese-Vietnamese dictionary ("Trung-Việt") is built from:
+
+- Hán Thông data/dict.u8, https://github.com/DucThanhNguyen/han-thong
+  (CC BY-SA 4.0), itself an extension of
+- CVDICT by Phong Phan (CC BY-SA 4.0), mirror https://github.com/teefan/CVDICT,
+  a Vietnamese translation of
+- CC-CEDICT, (c) MDBG, https://www.mdbg.net/chinese/dictionary?page=cedict
+  (CC BY-SA 4.0).
+- hanviet-pinyin-wordlist by Phong Phan (MIT, see hanviet-pinyin-wordlist-MIT.txt),
+  for Hán-Việt readings missing from Hán Thông.
+- jieba dict.txt word frequencies, https://github.com/fxsjy/jieba (MIT).
+- HSK 3.0 levels, https://github.com/ivankra/hsk30 (MIT).
+
+Changes: entries without a meaning were dropped, classifier notes were spelled
+out, Hán-Việt readings were filled in and capitalised, and entries were ranked by
+frequency and tagged with HSK levels. This dictionary is shared under CC BY-SA 4.0
+(https://creativecommons.org/licenses/by-sa/4.0/).

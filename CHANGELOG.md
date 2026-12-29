@@ -1,4 +1,4 @@
-## [Unreleased] (Mandarin learner fork)
+## [2.1.0.1] - 2026-12-29 (Mandarin learner fork)
 
 ### Changed
 

@@ -24,6 +24,7 @@ class CrossPointState : public PersistableStore<CrossPointState> {
   std::string openEpubPath;
   std::string favoriteSleepImagePath;
   std::string preferredSleepFolderPath;
+  std::string chargePreparationFolder;
   uint16_t recentSleepImages[SLEEP_RECENT_COUNT] = {};  // circular buffer of recent wallpaper indices
   uint8_t recentSleepPos = 0;                           // next write slot
   uint8_t recentSleepFill = 0;                          // valid entries (0..SLEEP_RECENT_COUNT)
@@ -32,6 +33,10 @@ class CrossPointState : public PersistableStore<CrossPointState> {
   uint8_t recentBootPos = 0;                          // next write slot
   uint8_t recentBootFill = 0;                         // valid entries (0..BOOT_RECENT_COUNT)
   uint8_t readerActivityLoadCount = 0;
+  std::string takeReaderResumePath();
+  void discardInterruptedResume() {
+    if (readerActivityLoadCount) openEpubPath.clear();
+  }
   bool lastSleepFromReader = false;
   bool showBootScreen = true;
   // One-shot marker set when a Quick Lock timeout puts the device to sleep.

@@ -107,12 +107,12 @@ size_t OpdsParser::write(uint8_t c) { return write(&c, 1); }
 size_t OpdsParser::write(const uint8_t* xmlData, const size_t length) {
   if (errorOccured || !parser) {
     errorOccured = true;
-    return length;
+    return 0;
   }
   if (!xmlData && length > 0) {
     errorOccured = true;
     errorReason = OpdsParserError::INVALID_INPUT;
-    return length;
+    return 0;
   }
 
   const char* currentPos = reinterpret_cast<const char*>(xmlData);
@@ -128,7 +128,7 @@ size_t OpdsParser::write(const uint8_t* xmlData, const size_t length) {
       LOG_DBG("OPDS", "Couldn't allocate memory for buffer");
       destroyXmlParser(parser);
       parser = nullptr;
-      return length;
+      return 0;
     }
 
     memcpy(buf, currentPos, toRead);
@@ -140,7 +140,7 @@ size_t OpdsParser::write(const uint8_t* xmlData, const size_t length) {
               XML_ErrorString(XML_GetErrorCode(parser)));
       destroyXmlParser(parser);
       parser = nullptr;
-      return length;
+      return 0;
     }
     currentPos += toRead;
     remaining -= toRead;
@@ -179,6 +179,7 @@ void OpdsParser::clear() {
   entryCount = 0;
   truncated = false;
   searchTemplate.clear();
+  searchDescriptionUrl.clear();
   nextPageUrl.clear();
   prevPageUrl.clear();
   currentEntry = OpdsEntry{};
@@ -252,9 +253,13 @@ void XMLCALL OpdsParser::startElement(void* userData, const XML_Char* name, cons
       const char* rel = findAttribute(atts, "rel");
       const char* type = findAttribute(atts, "type");
 
-      if (rel && strcmp(rel, "search") == 0) {
+      const bool isSearch = rel && strcmp(rel, "search") == 0;
+      if (isSearch && !self->inEntry) {
         if (strstr(href, "{searchTerms}") != nullptr) {
           assignBounded(self->searchTemplate, href, MAX_SEARCH_TEMPLATE_CHARS);
+        } else if (type && std::strcmp(type, "application/opensearchdescription+xml") == 0 &&
+                   strnlen(href, MAX_SEARCH_TEMPLATE_CHARS + 1) <= MAX_SEARCH_TEMPLATE_CHARS) {
+          self->searchDescriptionUrl = href;
         }
       } else if (rel && strcmp(rel, "next") == 0 && !self->inEntry) {
         assignBounded(self->nextPageUrl, href, MAX_PAGE_URL_CHARS);
@@ -262,7 +267,7 @@ void XMLCALL OpdsParser::startElement(void* userData, const XML_Char* name, cons
         assignBounded(self->prevPageUrl, href, MAX_PAGE_URL_CHARS);
       }
 
-      if (self->inEntry) {
+      if (self->inEntry && !isSearch) {
         if (rel && type && strstr(rel, "opds-spec.org/acquisition") != nullptr &&
             strcmp(type, "application/epub+zip") == 0) {
           // Prefer plain EPUB links over derived formats when multiple
@@ -363,16 +368,18 @@ void XMLCALL OpdsParser::endElement(void* userData, const XML_Char* name) {
     }
     self->inEntry = false;
   } else if (self->inEntry) {
+    // Retain the shared text scratch: moving it transfers a previous long
+    // description's spare capacity into even a short title/author/id.
     if (strcmp(name, "title") == 0 || strstr(name, ":title") != nullptr) {
-      if (self->inTitle) self->currentEntry.title = std::move(self->currentText);
+      if (self->inTitle) self->currentEntry.title = self->currentText;
       self->inTitle = false;
     } else if (strcmp(name, "author") == 0 || strstr(name, ":author") != nullptr) {
       self->inAuthor = false;
     } else if (self->inAuthorName && (strcmp(name, "name") == 0 || strstr(name, ":name") != nullptr)) {
-      if (self->currentEntry.author.empty()) self->currentEntry.author = std::move(self->currentText);
+      if (self->currentEntry.author.empty()) self->currentEntry.author = self->currentText;
       self->inAuthorName = false;
     } else if (strcmp(name, "id") == 0 || strstr(name, ":id") != nullptr) {
-      if (self->inId) self->currentEntry.id = std::move(self->currentText);
+      if (self->inId) self->currentEntry.id = self->currentText;
       self->inId = false;
     }
   }

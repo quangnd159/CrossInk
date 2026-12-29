@@ -4,6 +4,7 @@
 #include <ArduinoJson.h>
 #include <Logging.h>
 
+#include <atomic>
 #include <mutex>
 #include <string>
 
@@ -52,7 +53,8 @@ class PersistableStoreBase {
   // instead of instantiating serializeJson/deserializeJson in their own TU —
   // that per-TU duplication is exactly what this class exists to prevent.
 
-  // Serializes doc and writes it to path (ensures /.crosspoint exists). Logs on failure.
+  // Includes transaction files so legacy migration cannot supersede an interrupted save.
+  static bool hasStoreFile(const char* path);
   static bool recoverAtomicFile(const char* path);
   static bool writeDocToFileAtomic(const char* path, const JsonDocument& doc);
   static bool writeDocToFile(const char* path, const JsonDocument& doc);
@@ -60,6 +62,12 @@ class PersistableStoreBase {
   // Writes through path.tmp and keeps path.bak until replacement succeeds. readDocFromFile()
   // recovers that backup after an interrupted replacement.
   static bool writeDocToFileAtomically(const char* path, const JsonDocument& doc);
+
+  // Reads an already resolved authoritative file without recovery checks.
+  // Use after recovery, or immediately after a successful boot inventory has
+  // positively identified the primary and ruled out its sidecars. A failed
+  // read must not be interpreted as absence.
+  static bool readResolvedDocFromFile(const char* path, JsonDocument& doc);
 
   // Reads path and parses it into doc. Returns false silently when the file
   // does not exist (expected on first boot); logs on read/parse failure.
@@ -105,7 +113,12 @@ class PersistableStore : public PersistableStoreBase {
   }
 
   static T& getInstance() {
+    // SETTINGS is read all the time. The compiler takes a lock on every call to
+    // reach a function's static, so only the first call should get that far.
+    static std::atomic<T*> ready{nullptr};
+    if (T* existing = ready.load(std::memory_order_acquire)) return *existing;
     static T instance;
+    ready.store(&instance, std::memory_order_release);
     return instance;
   }
 

@@ -13,9 +13,9 @@
 //
 // A Mandarin pack lives in /.dictionaries/zh/ or /dictionaries/zh/. When one is
 // installed, Han lookups go to it first and fall back to the configured StarDict
-// dictionary. The matched entry is formatted as simple HTML into a tiny scratch
-// StarDict entry under /.crosspoint/cjkdict/, so the existing definition view,
-// paging, nested lookup, history and clipping flows all work unchanged.
+// dictionary. The matched entry is formatted as simple HTML and handed to the
+// definition view in RAM (DictLocation::html), so a lookup writes nothing to the
+// SD card; paging, nested lookup, history and clipping work as for a StarDict.
 namespace CjkDictionary {
 
 // Language folder of the Mandarin pack (also accepted for Traditional packs:
@@ -33,8 +33,8 @@ bool wantsWord(const std::string& word);
 // `prefixNoticeFormat` is given; then a miss falls back to the longest dictionary
 // word at the start of `word` (selecting 我们的 finds 我们), and the entry opens
 // with that notice, formatted with the selection and the headword shown (two %s).
-// On success the entry is written to the scratch StarDict file and the returned
-// location points at it. readError is set only for SD failures.
+// On success the returned location carries the formatted entry in `html`.
+// readError means the lookup could not be completed (SD failure or low memory).
 // When `vocab` is given, a found entry is also staged for the learner's
 // vocabulary log (see VocabLog.h) with that sentence and book; it is written
 // only if the learner presses Save in the definition popup.
@@ -52,9 +52,15 @@ DictLocation locate(const std::string& word, const VocabContext* vocab = nullptr
 constexpr int kMaxWordChars = 8;
 uint8_t matchLengthsAt(const std::string& text, size_t byteOffset, uint8_t priority[kMaxWordChars]);
 
-// Free the pack's index caches (~30 KB) and forget the availability probe. Call
-// when a lookup session ends so the reader gets its heap back.
+// Free the pack's index caches and forget the availability probe. Call when the
+// dictionary files may change: file transfer, USB drive.
 void releaseCaches();
+
+// A lookup session ended: close the pack's files and return internal heap to the
+// reader. While a book is open (setBookOpen) the next lookup skips the file
+// probes, and PSRAM devices keep the index; otherwise this releases everything.
+void endLookup();
+void setBookOpen(bool open);
 
 // Convert one pack definition (Matcha's plain layout: 【reading】, [level] tags,
 // "→ note" lines, "• gloss" bullets, example lines, entries joined by "\n\n---\n")

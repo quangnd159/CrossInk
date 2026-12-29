@@ -53,7 +53,7 @@ X4 Pro only. See [Home Button (X4 Pro)](#home-button-x4-pro) below.
 ### Side Buttons
 
 - **Orientation Aware**
-- **Up + Down Combo** (X4 and touchscreen devices)
+- **Up + Down Combo** (X4 and touchscreen devices except EEGO)
 - **Left/Up** short-press and long-press actions
 - **Right/Down** short-press and long-press actions
 
@@ -98,7 +98,7 @@ By default, tap the left third of the page to go back and the right two-thirds
 to go forward.
 
 > [!NOTE]
-> **Advanced:** If either setting is **Inverted Tap**, the zones flip: the left
+> If either setting is **Inverted Tap**, the zones flip: the left
 > two-thirds go forward and the right third goes back. If only one direction
 > allows taps, a tap anywhere on the page turns in that direction. The top and
 > bottom bands of the screen are kept for vertical gestures, so taps there do
@@ -113,7 +113,7 @@ fingers. While reading an EPUB or TXT book, move two fingers apart to make the
 text bigger, or together to make it smaller. Each pinch changes the font by one
 size step. You can turn it off in **Settings > Controls > Taps & Gestures**.
 It needs **Touch Reader Controls** to be on. It cannot resize XTC books,
-because their pages are pre-rendered images.
+because their pages are saved as images.
 
 ## Two-finger Screen Rotation
 
@@ -162,7 +162,7 @@ Available actions depend on the device and the book:
 Brightness and warmth change while you drag, and a longer swipe gives finer
 adjustments. Use a clear, mostly straight motion so both fingers are read as
 one gesture. **Select Chapter** opens the chapter list. In XTC books, the
-chapter and font-size actions do nothing, because the pages are pre-rendered
+chapter and font-size actions do nothing, because the pages are saved
 images.
 
 ## Edge Gestures
@@ -203,7 +203,7 @@ you can choose:
   orientation changes. The labels describe the direction the page turns.
 - **Ignore** to leave a press unassigned.
 
-XTC books have pre-rendered pages, so font-size and page-rotation actions do not
+XTC books have pages saved as images, so font-size and page-rotation actions do not
 apply. **Orientation Aware** is a separate switch that makes the buttons follow
 the way you hold the device.
 
@@ -274,11 +274,17 @@ works.
 
 ## Up + Down Shortcut
 
-On the Xteink X4 and on touchscreen devices, **Settings > Controls > Side
-Buttons > Up + Down Combo** runs an action when you press both side buttons
+On the Xteink X4 and on touchscreen devices other than EEGO, **Settings >
+Controls > Side Buttons > Up + Down Combo** runs an action when you press both side buttons
 together. It is off by default. On a touchscreen device, if you have turned the
 reader touchscreen off, this combo does something else instead: it opens a menu
 so you can always turn the touchscreen back on.
+
+On **EEGO**, Up + Down is reserved for the device's hardware reset. It is not
+offered as a shortcut or Quick Actions trigger, on the device or in web settings.
+Previously saved Up + Down assignments do not run. If you disable the
+touchscreen, restarting the EEGO re-enables it automatically. This reboot
+recovery behavior applies only to EEGO.
 
 ## Home Button (X4 Pro)
 
@@ -304,7 +310,7 @@ replaces whatever that button press did before. The available triggers are
 short- or long-press Power, **Power + Up Combo**, **Up + Down Combo**, each
 side-button short or long press, and on X4 Pro, **Tap Home**, **Long-Press
 Home**, or **Double Tap Home**. Button devices can also use **Long-press Back**
-and **Long-press Menu**.
+and **Long-press Menu**. EEGO does not offer **Up + Down Combo** as a trigger.
 
 ## Quick Lock
 
@@ -319,7 +325,7 @@ shortcut to lock. While locked, only that same shortcut unlocks; all other
 buttons (including **Power + Volume Down** screenshots) and the touchscreen
 stay locked.
 
-Quick Lock still follows the regular **Time to Sleep** setting. If the timeout
+Quick Lock still follows the regular **Time to Auto-Sleep** setting. If the timeout
 expires, the device sleeps and restores the lock when it wakes. Reading timers
 pause while Quick Lock is active.
 

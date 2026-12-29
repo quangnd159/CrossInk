@@ -949,7 +949,14 @@ void DictHtmlRenderer::feedPlainText(const char* buf, int len, bool isLast, char
 // Stream-render from .dict file (definition never held in RAM)
 // ---------------------------------------------------------------------------
 
-void DictHtmlRenderer::parseOpenFile(HalFile& file, uint32_t size) {
+int DictHtmlRenderer::ByteSource::read(char* out, const uint32_t count) {
+  if (file) return file->read(reinterpret_cast<uint8_t*>(out), static_cast<int>(count));
+  memcpy(out, memory, count);  // Callers never ask for more than the size they were given.
+  memory += count;
+  return static_cast<int>(count);
+}
+
+void DictHtmlRenderer::parseSource(ByteSource source, uint32_t size) {
   XML_SetUserData(parser, this);
   XML_SetElementHandler(parser, onStart, onEnd);
   XML_SetCharacterDataHandler(parser, onText);
@@ -969,7 +976,7 @@ void DictHtmlRenderer::parseOpenFile(HalFile& file, uint32_t size) {
 
     while (remaining > 0 && !parseError) {
       const uint32_t toRead = remaining < sizeof(chunk) ? remaining : static_cast<uint32_t>(sizeof(chunk));
-      int n = file.read(reinterpret_cast<uint8_t*>(chunk), static_cast<int>(toRead));
+      const int n = source.read(chunk, toRead);
       if (n <= 0) break;
       remaining -= static_cast<uint32_t>(n);
       normalizeHtmlChunk(chunk, n, remaining == 0);
@@ -1016,7 +1023,7 @@ const std::vector<StyledSpan>& DictHtmlRenderer::renderFromFile(const char* dict
   }
   file.seekSet(offset);
 
-  parseOpenFile(file, size);
+  parseSource(ByteSource{.file = &file}, size);
   file.close();
 
   for (auto& s : spans) {
@@ -1046,32 +1053,47 @@ bool DictHtmlRenderer::renderFromFileStreaming(const char* dictPath, uint32_t of
   }
   file.seekSet(offset);
 
-  parseOpenFile(file, size);
+  parseSource(ByteSource{.file = &file}, size);
   file.close();
 
   spanSink_ = SpanSink{};  // streaming never materializes spans/textBuf — nothing to fix up
   return !parseError;
 }
 
+bool DictHtmlRenderer::renderFromMemoryStreaming(const char* html, const uint32_t size, const SpanSink& sink) {
+  reset();
+  if (!parser || !html) {
+    parseError = true;
+    return false;
+  }
+  spanSink_ = sink;
+  parseSource(ByteSource{.memory = html}, size);
+  spanSink_ = SpanSink{};
+  return !parseError;
+}
+
 bool DictHtmlRenderer::renderPlainTextFromFileStreaming(const char* dictPath, uint32_t offset, uint32_t size,
                                                         const SpanSink& sink) {
-  reset();
-  spanSink_ = sink;
-
   HalFile file;
   if (!Storage.openFileForRead("DICT", dictPath, file)) {
     LOG_ERR("DHTML", "Failed to open plain-text fallback: %s", dictPath);
-    spanSink_ = SpanSink{};
     return false;
   }
-  if (!file.seekSet(offset)) {
-    LOG_ERR("DHTML", "Failed to seek plain-text fallback: %s", dictPath);
-    file.close();
-    spanSink_ = SpanSink{};
-    return false;
-  }
+  const bool readOk = file.seekSet(offset) && plainTextSource(ByteSource{.file = &file}, size, sink);
+  file.close();
+  if (!readOk) LOG_ERR("DHTML", "Failed reading plain-text fallback: %s", dictPath);
+  return readOk;
+}
 
-  // Matches the normal streaming path: one SD read buffer plus a bounded
+bool DictHtmlRenderer::renderPlainTextFromMemoryStreaming(const char* html, const uint32_t size, const SpanSink& sink) {
+  return html && plainTextSource(ByteSource{.memory = html}, size, sink);
+}
+
+bool DictHtmlRenderer::plainTextSource(ByteSource source, const uint32_t size, const SpanSink& sink) {
+  reset();
+  spanSink_ = sink;
+
+  // Matches the normal streaming path: one read buffer plus a bounded
   // cross-chunk entity carry. No definition-sized fallback allocation.
   char chunk[512];
   char entityCarry[64];
@@ -1080,7 +1102,7 @@ bool DictHtmlRenderer::renderPlainTextFromFileStreaming(const char* dictPath, ui
   bool readOk = true;
   while (remaining > 0) {
     const uint32_t toRead = remaining < sizeof(chunk) ? remaining : static_cast<uint32_t>(sizeof(chunk));
-    const int n = file.read(reinterpret_cast<uint8_t*>(chunk), static_cast<int>(toRead));
+    const int n = source.read(chunk, toRead);
     if (n <= 0) {
       readOk = false;
       break;
@@ -1094,10 +1116,7 @@ bool DictHtmlRenderer::renderPlainTextFromFileStreaming(const char* dictPath, ui
   }
   if (entityCarryLen > 0 && readOk) feedPlainText(entityCarry, entityCarryLen, true, nullptr, nullptr);
   flushPending();
-  file.close();
   spanSink_ = SpanSink{};
-
-  if (!readOk) LOG_ERR("DHTML", "Failed reading plain-text fallback: %s", dictPath);
   return readOk;
 }
 

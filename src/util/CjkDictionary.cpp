@@ -15,12 +15,13 @@
 namespace CjkDictionary {
 namespace {
 
-// Scratch StarDict entry the definition view streams from. The parent folder's
-// name is what the view shows as the dictionary name, so it is the pack title.
-constexpr const char* kScratchRoot = "/.crosspoint/cjkdict";
+// Pseudo dictionary path of pack entries. Nothing is stored there; the view shows
+// the parent folder's name as the dictionary name, so that is the pack title.
+constexpr const char* kPathRoot = "/.crosspoint/cjkdict";
 
 enum class Availability : uint8_t { Unknown, Present, Absent };
 Availability g_availability = Availability::Unknown;
+bool g_bookOpen = false;
 
 void selectMandarin() { DictIndex::setLanguageFolder(kMandarinFolder); }
 
@@ -49,10 +50,10 @@ bool startsWith(const char* text, const size_t len, const char* prefix) {
   return len >= prefixLen && std::memcmp(text, prefix, prefixLen) == 0;
 }
 
-// Folder-safe pack title for the scratch path: the definition view prints the
-// folder name in its footer, and FAT rejects a handful of ASCII punctuation
-// marks. UTF-8 bytes pass through, since long names are UTF-8 (Trung-Việt).
-std::string scratchFolderName() {
+// Pack title as one path component, for the definition view's footer. A title may
+// hold ASCII punctuation such as '/', which would split the path; UTF-8 bytes pass
+// through (Trung-Việt).
+std::string packFolderName() {
   const char* title = DictIndex::slotTitle(DictIndex::DICT_JMDICT);
   std::string name;
   for (const char* p = title; p && *p; p++) {
@@ -65,37 +66,6 @@ std::string scratchFolderName() {
   while (!name.empty() && (name.back() == ' ' || name.back() == '.')) name.pop_back();
   if (name.empty()) name = "Chinese";
   return name;
-}
-
-bool writeScratchEntry(const std::string& html, std::string& stemOut) {
-  const std::string folder = std::string(kScratchRoot) + "/" + scratchFolderName();
-  if (!Storage.ensureDirectoryExists(folder.c_str())) {
-    LOG_ERR("CJKD", "Cannot create %s", folder.c_str());
-    return false;
-  }
-  stemOut = folder + "/entry";
-
-  HalFile ifo;
-  if (!Storage.openFileForWrite("CJKD", stemOut + ".ifo", ifo)) {
-    LOG_ERR("CJKD", "Cannot write scratch .ifo");
-    return false;
-  }
-  static constexpr char kIfo[] = "StarDict's dict ifo file\nversion=2.4.2\nsametypesequence=h\n";
-  const bool ifoOk = ifo.write(reinterpret_cast<const uint8_t*>(kIfo), sizeof(kIfo) - 1) == sizeof(kIfo) - 1;
-  ifo.close();
-
-  HalFile dict;
-  if (!ifoOk || !Storage.openFileForWrite("CJKD", stemOut + ".dict", dict)) {
-    LOG_ERR("CJKD", "Cannot write scratch .dict");
-    return false;
-  }
-  const size_t written = dict.write(reinterpret_cast<const uint8_t*>(html.data()), html.size());
-  dict.close();
-  if (written != html.size()) {
-    LOG_ERR("CJKD", "Short scratch write (%u/%u)", static_cast<unsigned>(written), static_cast<unsigned>(html.size()));
-    return false;
-  }
-  return true;
 }
 
 // One entry block of a pack definition (between "---" separators).
@@ -284,6 +254,7 @@ DictLocation locate(const std::string& word, const VocabContext* vocab, const ch
   DictLocation loc;
   if (!available()) return loc;
   selectMandarin();
+  DictIndex::consumeLookupFailed();  // left by segmentation or an earlier lookup
 
   DictEntry entry;
   bool found = DictIndex::lookupExact(word.c_str(), entry);
@@ -298,8 +269,8 @@ DictLocation locate(const std::string& word, const VocabContext* vocab, const ch
     }
   }
   if (!found || entry.definition.empty()) {
-    if (DictIndex::consumeHeapLimited()) {
-      LOG_ERR("CJKD", "Lookup dropped for low heap: %s", word.c_str());
+    if (DictIndex::consumeLookupFailed()) {
+      LOG_ERR("CJKD", "Lookup failed for low heap or a card error: %s", word.c_str());
       loc.readError = true;
     }
     return loc;
@@ -308,10 +279,12 @@ DictLocation locate(const std::string& word, const VocabContext* vocab, const ch
   std::string html;
   if (isPrefix) {
     // The selection itself is not a word: say so above the entry shown instead.
-    char notice[192];
-    std::snprintf(notice, sizeof(notice), prefixNoticeFormat, word.c_str(), entry.headword.c_str());
+    // Sized to fit: a selection can be long, and a cut-off character is invalid markup.
+    const int length = std::snprintf(nullptr, 0, prefixNoticeFormat, word.c_str(), entry.headword.c_str());
+    std::string notice(length > 0 ? static_cast<size_t>(length) : 0, '\0');
+    std::snprintf(notice.data(), notice.size() + 1, prefixNoticeFormat, word.c_str(), entry.headword.c_str());
     html += "<p><i>";
-    appendEscaped(html, notice, std::strlen(notice));
+    appendEscaped(html, notice.data(), notice.size());
     html += "</i></p>";
   }
   html += formatEntryHtml(entry.headword, entry.definition);
@@ -322,15 +295,11 @@ DictLocation locate(const std::string& word, const VocabContext* vocab, const ch
   entry.definition.clear();
   entry.definition.shrink_to_fit();
 
-  std::string stem;
-  if (!writeScratchEntry(html, stem)) {
-    loc.readError = true;
-    return loc;
-  }
-  loc.folderPath = std::move(stem);
+  loc.folderPath = std::string(kPathRoot) + "/" + packFolderName() + "/entry";
   loc.headword = std::move(entry.headword);
   loc.offset = 0;
   loc.size = static_cast<uint32_t>(html.size());
+  loc.html = std::make_shared<const std::string>(std::move(html));
   loc.found = true;
   return loc;
 }
@@ -344,6 +313,19 @@ uint8_t matchLengthsAt(const std::string& text, const size_t byteOffset, uint8_t
 void releaseCaches() {
   DictIndex::releaseCaches();
   g_availability = Availability::Unknown;
+}
+
+void endLookup() {
+  if (g_bookOpen) {
+    DictIndex::suspend();
+  } else {
+    releaseCaches();
+  }
+}
+
+void setBookOpen(const bool open) {
+  g_bookOpen = open;
+  if (!open) releaseCaches();
 }
 
 }  // namespace CjkDictionary

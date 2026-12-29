@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the built-in Chinese UI fallback fonts (cjk_ui_8/10/12).
+"""Generate the built-in Chinese UI fallback fonts (cjk_ui.h, 8/10/12 pt).
 
 The Inter UI fonts are Latin-only. These fonts fill in Chinese glyphs for menus,
 file names and book titles without any SD-card setup. They are attached to the
@@ -18,8 +18,8 @@ CJK punctuation and full-width forms are always included. Rarer characters are
 drawn from the reader's SD-card font when one is selected (whole-string
 fallback in GfxRenderer::resolveTextFontId), or by a UI Font on S3 readers.
 
-Glyphs are 1-bit and uncompressed to match the Inter UI fonts' rendering path;
-the three sizes cost about 0.8 MB of flash.
+Glyphs are 1-bit and coded losslessly one by one (cjk_ui_pack.py). The three
+sizes cost about 0.4 MB of flash; X3/X4 firmware links only the 10 pt size.
 
 Usage (from this directory):
     python3 generate-cjk-ui-fonts.py
@@ -28,6 +28,8 @@ Usage (from this directory):
 import subprocess
 import sys
 from pathlib import Path
+
+import cjk_ui_pack
 
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE.parent / "builtinFonts/source/NotoSansCJKsc/NotoSansCJKsc-Regular.otf"
@@ -59,18 +61,16 @@ def main():
     args = []
     for first, last in intervals():
         args += ["--additional-intervals", f"{first:#x},{last:#x}"]
+    faces = {}
     for size in SIZES:
         name = f"cjk_ui_{size}"
-        header = subprocess.run(
+        faces[size] = subprocess.run(
             [sys.executable, str(HERE / "fontconvert.py"), name, str(size), str(SOURCE),
              "--no-default-intervals", *args],
             stdout=subprocess.PIPE, check=True, text=True,
         ).stdout
-        # The interval list is thousands of arguments; point at this script instead.
-        lines = [" * Command used: generate-cjk-ui-fonts.py (characters from cjk-ui-charset.txt)"
-                 if line.startswith(" * Command used:") else line for line in header.splitlines()]
-        (OUTPUT / f"{name}.h").write_text("\n".join(lines) + "\n", encoding="utf-8")
-        print(f"Generated {OUTPUT / name}.h")
+    (OUTPUT / "cjk_ui.h").write_text(cjk_ui_pack.pack(faces), encoding="utf-8")
+    print(f"Generated {OUTPUT / 'cjk_ui.h'}")
 
 
 if __name__ == "__main__":

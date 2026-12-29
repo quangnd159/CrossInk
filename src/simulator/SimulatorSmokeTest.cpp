@@ -3,6 +3,7 @@
 #include "SimulatorSmokeTest.h"
 
 #include <Epub.h>
+#include <Epub/WordSpacing.h>
 #include <Epub/parsers/ChapterHtmlSlimParser.h>
 #include <HalScreenCalibration.h>
 #include <HalStorage.h>
@@ -10,33 +11,46 @@
 #include <LibraryBuilder.h>
 #include <LibraryIndexFile.h>
 #include <Logging.h>
+#include <SDL.h>
+#include <SdCardFont.h>
+#include <Utf8.h>
 #include <WiFi.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 
 #include "AssetDownloadSmokeTest.h"
 #include "BookFontSystem.h"
+#include "BookmarkListSmokeTest.h"
 #include "CjkDictionarySmokeTest.h"
 #include "ClippingSelectionSmokeTest.h"
 #include "OpdsCatalogSmokeTest.h"
+#include "PluginSmokeTest.h"
 #include "ReadingUploadSmokeTest.h"
 #include "SilentRestart.h"
 #include "StatsUploadSmokeTest.h"
+#include "UpstreamFeatureSmokeTest.h"
+#include "util/DictionaryRegistry.h"
+#include "util/FolderBookIterator.h"
+#include "util/ImageDisplayMode.h"
 #include "util/WordSelectNavigator.h"
 #if CROSSINK_SCALABLE_FONTS
 #include <HalScalableFont.h>
-
-#include <fstream>
+#include <ScalableBuiltins.h>
+#include <builtinFonts/bitter_12_regular.h>
 
 #include "FontInstaller.h"
 #include "TtfRenderProfileStore.h"
 #endif
 #include <AppVersion.h>
 #include <ArduinoJson.h>
+#include <Bitmap.h>
 #include <Epub/hyphenation/Hyphenator.h>
 #include <SupportInfo.h>
 
@@ -58,39 +72,55 @@
 #include "WifiCredentialStore.h"
 #include "activities/Activity.h"
 #include "activities/ActivityManager.h"
+#include "activities/boot_sleep/ChargingBookPreparation.h"
+#include "activities/boot_sleep/SleepActivity.h"
+#include "activities/boot_sleep/SleepCoverAssets.h"
 #include "activities/home/AlertActivity.h"
 #include "activities/home/BookActions.h"
 #include "activities/home/FileBrowserActivity.h"
 #include "activities/home/HomeActivity.h"
 #include "activities/home/RecentBookProgress.h"
+#include "activities/home/SavedItemsHomeActivity.h"
 #include "activities/library/LibraryActivity.h"
 #include "activities/network/CrossPointWebServerActivity.h"
+#include "activities/network/NetworkModeSelectionActivity.h"
 #include "activities/network/StatsUploadActivity.h"
 #include "activities/network/UsbDriveActivity.h"
 #include "activities/reader/BookLoadingFeedback.h"
 #include "activities/reader/BookReadingStats.h"
 #include "activities/reader/BookStatsActivity.h"
 #include "activities/reader/BookStatsView.h"
+#include "activities/reader/DictionaryDefinitionActivity.h"
+#include "activities/reader/DictionaryWordSelectActivity.h"
+#include "activities/reader/EndOfBookOptions.h"
 #include "activities/reader/EpubReaderActivity.h"
 #include "activities/reader/EpubReaderBookmarkListActivity.h"
 #include "activities/reader/EpubReaderChapterSelectionActivity.h"
 #include "activities/reader/EpubReaderClippingListActivity.h"
 #include "activities/reader/EpubReaderDrawerActivity.h"
 #include "activities/reader/EpubReaderFootnotesActivity.h"
+#include "activities/reader/EpubReaderPercentSelectionActivity.h"
 #include "activities/reader/EpubReaderUtils.h"
 #include "activities/reader/KOReaderSyncActivity.h"
+#include "activities/reader/QrDisplayActivity.h"
+#include "activities/reader/ReaderButtonShortcuts.h"
 #include "activities/reader/ReaderFontLoading.h"
+#include "activities/reader/ReaderRuling.h"
 #include "activities/reader/ReaderUtils.h"
-#include "activities/reader/SideButtonShortcuts.h"
 #include "activities/reader/TxtReaderActivity.h"
 #include "activities/reader/XtcReaderActivity.h"
 #include "activities/reader/XtcReaderMenuActivity.h"
 #include "activities/settings/AboutActivity.h"
 #include "activities/settings/AssetDownloadActivity.h"
+#include "activities/settings/DictionarySelectActivity.h"
+#include "activities/settings/FontDownloadActivity.h"
 #include "activities/settings/FontSelectionActivity.h"
 #include "activities/settings/FrontlightTimePickerActivity.h"
 #include "activities/settings/HyphenationManagerActivity.h"
 #include "activities/settings/KOReaderSettingsActivity.h"
+#include "activities/settings/KeyboardLayoutsActivity.h"
+#include "activities/settings/OpdsServerListActivity.h"
+#include "activities/settings/OtaUpdateActivity.h"
 #include "activities/settings/QuickActionsActivity.h"
 #include "activities/settings/ReleaseNotesActivity.h"
 #include "activities/settings/ScreenCalibrationActivity.h"
@@ -98,12 +128,17 @@
 #include "activities/settings/StatusBarSettingsActivity.h"
 #include "activities/util/ConfirmationActivity.h"
 #include "activities/util/FrontlightPanelActivity.h"
+#include "activities/util/IntervalSelectionActivity.h"
 #include "activities/util/KeyboardEntryActivity.h"
 #include "activities/util/OptionSelectionActivity.h"
 #include "components/CompactHeader.h"
+#include "components/CoverGridHomeUi.h"
 #include "components/HeaderDate.h"
 #include "components/TouchHeaderBackButton.h"
+#include "components/TouchRegistry.h"
 #include "components/UITheme.h"
+#include "components/themes/dashboard/DashboardTheme.h"
+#include "components/themes/minimal/MinimalTheme.h"
 #include "simulator/SimulatorHomeKeyInput.h"
 #include "sync/BookSyncFile.h"
 #include "sync/SyncIds.h"
@@ -116,10 +151,224 @@
 extern ActivityManager activityManager;
 extern GfxRenderer renderer;
 extern MappedInputManager mappedInputManager;
+extern bool dispatchButtonShortcut(const ButtonShortcutController::Result& result);
+extern CrossPointSettings::SHORT_PWRBTN getPowerButtonAction();
 
 // Use a detached reader so these boundary checks cannot race its render task.
 struct EpubReaderCompletionSmokeTest {
   static std::optional<uint32_t> statusAnchor;
+
+  static bool deferredRecents(const char* path) {
+    auto book = std::make_unique<Epub>(path, "/.crosspoint");
+    if (!book->load()) return false;
+    auto reader = std::make_unique<EpubReaderActivity>(renderer, mappedInputManager, std::move(book),
+                                                       EpubReaderActivity::BookReaderSettingsData{}, 1);
+    SETTINGS.removeReadBooksFromRecents = true;
+    reader->statsTrackingActive = false;
+    const auto listed = [&] {
+      const auto& books = RECENT_BOOKS.getBooks();
+      return std::any_of(books.begin(), books.end(), [path](const auto& entry) { return entry.path == path; });
+    };
+    // Reach the end before a new book was added. Paging back must still restore it.
+    reader->recentBookUpdatePending = true;
+    if (!reader->removeRecentBookEntry()) return false;
+    reader->flushFirstOpenRecents();
+    if (listed()) return false;
+    reader->updateRecentBookEntry();
+    if (!listed()) return false;
+
+    // Finish a previously opened book before the deferred promotion runs.
+    reader->recentBookUpdatePending = true;
+    reader->setBookCompleted(true);
+    reader->flushFirstOpenRecents();
+    if (listed()) return false;
+    reader->setBookCompleted(false);
+    return listed();
+  }
+
+  static bool readingSpeed(uint32_t& expected, void (*capture)(const char*)) {
+    static int step = 0;
+    static int lastPage = -1;
+    static int lastSpine = -1;
+    static uint32_t words = 0;
+    static uint32_t seconds = 0;
+    if (expected > 0) {
+      const auto* stats = dynamic_cast<BookStatsActivity*>(activityManager.simulatorCurrentActivity());
+      if (!stats) return false;
+      if (stats->estimatedReadingSpeed != expected) std::_Exit(1);
+      return true;
+    }
+    auto* reader = dynamic_cast<EpubReaderActivity*>(activityManager.simulatorCurrentActivity());
+    RenderLock lock(RenderLock::Mode::Try);
+    if (!lock.ownsLock() || !reader || !reader->section || reader->lastPresentedPage < 0 ||
+        (reader->lastPresentedPage == lastPage && reader->lastPresentedSpine == lastSpine))
+      return false;
+    lastPage = reader->lastPresentedPage;
+    lastSpine = reader->lastPresentedSpine;
+    if (!reader->statsTrackingActive || reader->readingSpeedPageWords.words < 20) std::_Exit(1);
+    if (step == 0) capture("session-wpm-warming-up");
+    if (words < BookReadingSpeed::minimumWords || step < 8) {
+      if (reader->stats.readingSpeed.wordsPerMinute() != 0 || reader->sessionReadingSpeed.wordsPerMinute() != 0)
+        std::_Exit(1);
+      uint32_t elapsed = 16;
+      const char* input = step == 1 ? "auto" : "button";
+      if (step == 2) elapsed = 1;
+      if (step == 3) elapsed = SETTINGS.getReadingIdleTimeThresholdSeconds() + 2;
+      if (step == 4) {
+        // Only the last two seconds of this page are timed after closing the menu.
+        reader->pageShownAtMs = millis() - 28000UL;
+        reader->pauseReadingPaceTimer("reader_menu");
+        reader->resumeReadingPaceTimer("reader_menu_return");
+        elapsed = 2;
+      }
+      if (step == 5 && (reader->stats.readingSpeed.words || reader->sessionReadingSpeed.words)) std::_Exit(1);
+      if (step >= 5) {
+        elapsed = step == 5 ? 40 : 20;
+        words += reader->readingSpeedPageWords.words;
+        seconds += elapsed;
+      }
+      reader->pageShownAtMs = millis() - elapsed * 1000UL;
+      if (reader->pageShownAtMs == 0) --reader->pageShownAtMs;
+      ++step;
+      reader->pageTurn(lock, true, input);
+      return false;
+    }
+    expected = (words * 60U + seconds / 2U) / seconds;
+    if (!expected || reader->stats.readingSpeed.wordsPerMinute() != expected ||
+        reader->sessionReadingSpeed.wordsPerMinute() != expected)
+      std::_Exit(1);
+    capture("session-wpm-current");
+    lock.unlock();
+    reader->onReaderMenuConfirm(EpubReaderMenuAction::READING_STATS);
+    return false;
+  }
+
+  static bool readingSpeedAfterReopen(uint32_t& expected) {
+    static int turns = 0;
+    static int lastPage = -1;
+    static int lastSpine = -1;
+    static uint32_t words = 0;
+    static uint32_t seconds = 0;
+    auto* reader = dynamic_cast<EpubReaderActivity*>(activityManager.simulatorCurrentActivity());
+    RenderLock lock(RenderLock::Mode::Try);
+    if (!lock.ownsLock() || !reader || !reader->section || reader->lastPresentedPage < 0 ||
+        (reader->lastPresentedPage == lastPage && reader->lastPresentedSpine == lastSpine))
+      return false;
+    lastPage = reader->lastPresentedPage;
+    lastSpine = reader->lastPresentedSpine;
+    const auto& speed = reader->stats.readingSpeed;
+    if (reader->sessionReadingSpeed.wordsPerMinute() != 0) std::_Exit(1);
+    if (turns == 0 && (speed.wordsPerMinute() != expected || reader->sessionReadingSpeed.samples != 0)) std::_Exit(1);
+    if (turns == 2) {
+      if (speed.words != words || speed.seconds != seconds || reader->sessionReadingSpeed.samples != 1) std::_Exit(1);
+      expected = (words * 60U + seconds / 2U) / seconds;
+      if (speed.wordsPerMinute() != expected) std::_Exit(1);
+      if (std::getenv("CROSSINK_SIMULATOR_SMOKE_RESET_READING_SPEED")) {
+        const auto readingSeconds = reader->stats.totalReadingSeconds;
+        const auto pagesTurned = reader->stats.totalPagesTurned;
+        const auto currentPage = reader->section->currentPage;
+        const auto currentSpine = reader->currentSpineIndex;
+        reader->resetPageReadingPace();
+        if (speed.wordsPerMinute() != expected) std::_Exit(1);
+        lock.unlock();
+        reader->onReaderMenuConfirm(EpubReaderMenuAction::RESET_READING_PACE);
+        const auto saved = BookReadingStats::load(reader->epub->getCachePath());
+        if (reader->sessionReadingSpeed.samples || speed.samples || speed.words || speed.seconds ||
+            saved.readingSpeed.samples || saved.readingSpeed.words || saved.readingSpeed.seconds ||
+            !reader->readingSpeedWarmupPending || reader->stats.totalReadingSeconds != readingSeconds ||
+            saved.totalReadingSeconds != readingSeconds || reader->stats.totalPagesTurned != pagesTurned ||
+            saved.totalPagesTurned != pagesTurned || reader->currentSpineIndex != currentSpine ||
+            reader->section->currentPage != currentPage)
+          std::_Exit(1);
+        LOG_INF("SMOKE", "Reset Reading Pace cleared saved WPM without clearing book stats or progress");
+        expected = 0;
+      }
+      return true;
+    }
+
+    constexpr uint32_t elapsed = 37;
+    if (turns == 1 && reader->readingSpeedPageWords.words < 15) std::_Exit(1);
+    words = speed.words + (turns == 1 ? reader->readingSpeedPageWords.words : 0U);
+    seconds = speed.seconds + (turns == 1 ? elapsed : 0U);
+    reader->pageShownAtMs = millis() - elapsed * 1000UL;
+    if (reader->pageShownAtMs == 0) --reader->pageShownAtMs;
+    ++turns;
+    reader->pageTurn(lock, true, "button");
+    return false;
+  }
+
+  static void openHomeReadingStats() {
+    static_cast<HomeActivity*>(activityManager.simulatorCurrentActivity())->onReadingStatsOpen();
+  }
+
+  static bool homeReadingStatsMatches(const char* bookPath, uint32_t expected) {
+    const auto* stats = static_cast<BookStatsActivity*>(activityManager.simulatorCurrentActivity());
+    return bookPath && stats->syncBookPath == bookPath && stats->estimatedReadingSpeed == expected;
+  }
+
+  static std::optional<bool> nextChapterPrefetch(EpubReaderActivity& reader) {
+    static bool interrupted = false;
+    static bool turned = false;
+    RenderLock lock(RenderLock::Mode::Try);
+    if (!lock.ownsLock() || !reader.section || reader.lastPresentedPage < 0) return std::nullopt;
+    if (turned) {
+      if (reader.lastPresentedSpine != 1) return std::nullopt;
+      return reader.lastPresentedPage == 0 && reader.section->isPartial() && reader.section->pageCount >= 3;
+    }
+    if (reader.section->isBuilding() || reader.section->isPartial()) return std::nullopt;
+    if (!reader.hasIndexingPsram) {
+      if (reader.nextChapterBuildAttempted || reader.nextChapterBuild ||
+          SETTINGS.indexingMethod != CrossPointSettings::INDEXING_INCREMENTAL || reader.epub->getSpineItemsCount() < 2)
+        return false;
+
+      // Cancel during cold XHTML extraction and verify that the partial stream is not published.
+      Section next(reader.epub, 1, renderer);
+      auto spec = SETTINGS.readerRenderSpec(reader.buildViewportWidth, reader.buildViewportHeight,
+                                            EpubRenderMode::CrossInkDefault);
+      int checks = 0;
+      bool cancelled = false;
+      SectionBuildOptions options{};
+      options.shouldCancel = [](void* context) { return ++*static_cast<int*>(context) >= 3; };
+      options.cancelContext = &checks;
+      options.cancellationObserved = &cancelled;
+      if (next.hasHtmlCache() || next.startBuild(spec, options) || !cancelled || next.isBuilding() ||
+          next.hasHtmlCache())
+        return false;
+
+      // Seed a different layout and verify that prefetch can prepare a replacement.
+      --spec.viewportWidth;
+      if (!next.createSectionFile(spec)) return false;
+
+      // Exercise the reader's PSRAM policy while keeping the simulator's host allocator.
+      reader.hasIndexingPsram = true;
+    }
+    if (reader.nextChapterBuild && !interrupted) {
+      lock.unlock();
+      reader.onUserInput();
+      RenderLock inputLock;
+      if (reader.nextChapterBuild || reader.nextChapterBuildAttempted) return false;
+      Section next(reader.epub, 1, renderer);
+      const auto oldSpec = SETTINGS.readerRenderSpec(reader.buildViewportWidth - 1, reader.buildViewportHeight,
+                                                     EpubRenderMode::CrossInkDefault);
+      if (!next.loadSectionFile(oldSpec) || next.isPartial() || next.pageCount < 3) return false;
+      interrupted = true;
+      return std::nullopt;
+    }
+    if (!reader.nextChapterBuildAttempted || reader.nextChapterBuild) return std::nullopt;
+    if (!interrupted || reader.currentSpineIndex != 0) return false;
+
+    reader.section->currentPage = reader.section->pageCount - 1;
+    turned = true;
+    reader.pageTurn(lock, true, "prefetch smoke");
+    return std::nullopt;
+  }
+
+  static bool fontBrowserReturn(EpubReaderActivity& reader, const char* family) {
+    RenderLock lock;
+    const int fontId = sdFontSystem.resolveFontId(family, SETTINGS.readerFontPointSize);
+    return fontId && SETTINGS.getReaderFontId() == fontId && reader.section && !reader.section->isBuilding() &&
+           reader.activeSectionFontId == fontId;
+  }
 #if !CROSSINK_SCALABLE_FONTS
   static bool fontReload(EpubReaderActivity& reader) {
     RenderLock lock;
@@ -180,12 +429,387 @@ struct EpubReaderCompletionSmokeTest {
         page + 1 < reader.section->pageCount ? reader.section->getVisibleTextOffsetForPage(page + 1) : std::nullopt;
     return !statusAnchor || (start && *start <= *statusAnchor && (!next || *next > *statusAnchor));
   }
-  static bool run(EpubReaderActivity& active) {
+
+  static bool turnDuringRelayout(EpubReaderActivity& reader, const bool touch) {
+    {
+      RenderLock lock;
+      if (!reader.section || reader.section->pageCount == 0) return false;
+      reader.section->currentPage = 0;
+      reader.prepareCurrentSectionForRelayout();
+      reader.section.reset();
+      reader.lastPageTurnTime = millis() - 250;
+    }
+    using Button = MappedInputManager::Button;
+    if (touch) {
+#if CROSSINK_APP_CAP_TOUCH
+      const int x = renderer.getScreenWidth() * 3 / 4;
+      const int y = renderer.getScreenHeight() / 2;
+      mappedInputManager.simulatorInjectTouchDown(x, y);
+      mappedInputManager.simulatorInjectTouchRelease(x, y);
+#else
+      return false;
+#endif
+    } else {
+      mappedInputManager.simulatorInjectPress(Button::Down);
+    }
+    reader.loop();
+    mappedInputManager.simulatorClearInputFrame();
+    if (!touch) {
+      mappedInputManager.simulatorInjectRelease(Button::Down);
+      reader.loop();
+      mappedInputManager.simulatorClearInputFrame();
+    }
+    if (reader.pendingManualPageTurns.size() != 1) return false;
+    int restoredSpine = -1;
+    bool chapterEnd = false;
+    {
+      RenderLock lock;
+      reader.render(std::move(lock));
+      if (!reader.section || reader.section->currentPage != 0) return false;
+      restoredSpine = reader.currentSpineIndex;
+      chapterEnd = reader.section->pageCount == 1 && !reader.section->isBuilding() && !reader.section->isPartial();
+    }
+    reader.loop();
+    RenderLock lock;
+    if (reader.pendingManualPageTurns.hasPending()) return false;
+    if (!chapterEnd) return reader.section && reader.section->currentPage == 1;
+    if (reader.section || reader.currentSpineIndex != restoredSpine + 1) return false;
+    reader.currentSpineIndex = restoredSpine;
+    reader.render(std::move(lock));
+    return reader.section && reader.section->currentPage == 0;
+  }
+
+#if CROSSINK_APP_CAP_TOUCH
+  static bool deferFootnoteWhileBusy(EpubReaderActivity& reader) {
+    const int x = renderer.getScreenWidth() / 2;
+    const int y = renderer.getScreenHeight() / 2;
+    {
+      RenderLock lock;
+      auto& registry = TouchRegistry::getInstance();
+      registry.beginFrame();
+      registry.add(Rect(x - 8, y - 8, 16, 16), reader.footnoteTouchFrame, TouchRegistry::Kind::Footnote);
+      registry.publish();
+      mappedInputManager.simulatorInjectTouchDown(x, y);
+      mappedInputManager.simulatorInjectTouchRelease(x, y);
+      reader.loop();
+      mappedInputManager.simulatorClearInputFrame();
+      if (!reader.deferredFootnoteTap || reader.pendingManualPageTurns.hasPending()) return false;
+
+      // A new page invalidates a link from the old published frame.
+      ++reader.footnoteTouchFrame;
+    }
+    return !reader.replayDeferredFootnoteTap() && !reader.deferredFootnoteTap;
+  }
+#endif
+  static bool readingPace(EpubReaderActivity& reader) {
+    for (const uint32_t sample : {20U, 40U}) {
+      reader.stats.setAverageForwardPageMillis(30000);
+      reader.stats.paceSampleCount = 100;
+      reader.sessionStartPaceMillis = 30000;
+      reader.sessionStartPaceSampleCount = 100;
+      reader.sessionPaceSampleSeconds = 0;
+      reader.sessionPaceSampleCount = 0;
+      reader.paceSampleWarmupPending = true;
+      reader.recordForwardPagePaceSample(sample, "pace_smoke_warmup");
+      reader.recordForwardPagePaceSample(1, "pace_smoke_fast");
+      reader.recordForwardPagePaceSample(SETTINGS.getReadingIdleTimeThresholdSeconds() + 1, "pace_smoke_idle");
+      if (reader.sessionPaceSampleCount != 0 || reader.stats.paceSampleCount != 100) return false;
+      for (uint16_t count = 1; count <= 12; ++count) {
+        reader.recordForwardPagePaceSample(sample, "pace_smoke");
+        const uint32_t expected = count < 10 ? 30000 + (static_cast<int>(sample) - 30) * 100 * count : sample * 1000;
+        float seconds = 0;
+        const char* source = nullptr;
+        uint16_t samples = 0;
+        if (!reader.getTimeLeftPaceSeconds(seconds, source, samples) || samples != count ||
+            static_cast<uint32_t>(seconds * 1000.0f + 0.5f) != expected ||
+            reader.stats.averageForwardPageMillis() != expected)
+          return false;
+      }
+    }
+    reader.resetReadingPaceData();
+    float seconds = 0;
+    const char* source = nullptr;
+    uint16_t samples = 0;
+    if (reader.stats.averageForwardPageMillis() != 0 || reader.getTimeLeftPaceSeconds(seconds, source, samples))
+      return false;
+    reader.recordForwardPagePaceSample(30, "pace_smoke_reset_warmup");
+    for (int i = 0; i < 3; ++i) reader.recordForwardPagePaceSample(30, "pace_smoke_reset_sample");
+    if (!reader.getTimeLeftPaceSeconds(seconds, source, samples) || seconds != 30.0f) return false;
+    reader.recordForwardPagePaceSample(28, "pace_smoke_fraction");
+    if (!reader.getTimeLeftPaceSeconds(seconds, source, samples) || seconds != 29.5f ||
+        reader.stats.averageForwardPageMillis() != 29500)
+      return false;
+    LOG_INF("SMOKE", "EPUB reading pace: filters, gradual handover, persisted pace and reset passed");
+    return true;
+  }
+  static bool run(EpubReaderActivity& active, void (*capture)(const char*)) {
     auto reader = std::make_unique<EpubReaderActivity>(renderer, mappedInputManager, nullptr,
                                                        EpubReaderActivity::BookReaderSettingsData{}, 1);
+    if (!readingPace(*reader)) return false;
     reader->epub = active.epub;
     const int spineCount = reader->epub->getSpineItemsCount();
     if (spineCount <= 0) return false;
+
+    const auto captureEstimate = [&](const char* name) {
+      RenderLock lock;
+      const auto originalBar = SETTINGS.bottomReaderStatusBar;
+      const int originalHeight = UITheme::getStatusBarHeight(renderer);
+      SETTINGS.bottomReaderStatusBar.hidden = false;
+      SETTINGS.bottomReaderStatusBar.slots = {};
+      SETTINGS.bottomReaderStatusBar.slots[ReaderStatusBarConfig::CENTER] = ReaderStatusBarItem::TimeLeftBook;
+      const int height = std::max(originalHeight, UITheme::getStatusBarHeight(renderer));
+      int top, right, bottom, left;
+      renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
+      renderer.fillRect(left, renderer.getScreenHeight() - bottom - height, renderer.getScreenWidth() - left - right,
+                        height, ReaderUtils::readerDarkModeEnabled());
+      reader->renderStatusBar();
+      capture(name);
+      SETTINGS.bottomReaderStatusBar = originalBar;
+    };
+
+    if (reader->epub->hasStablePageNumbers()) {
+      const auto previousImageRendering = SETTINGS.imageRendering;
+      SETTINGS.imageRendering = CrossPointSettings::IMAGES_SUPPRESS;
+      reader->syncPageReadingPaceLayout(160, 200);
+      reader->section = std::make_unique<Section>(reader->epub, 0, renderer, "_eta_smoke");
+      const auto spec = SETTINGS.readerRenderSpec(160, 200, EpubRenderMode::CrossInkDefault);
+      if (!reader->section->startBuild(spec)) return false;
+      while (reader->section->pageCount < 5 && !reader->section->isBuildComplete()) {
+        if (!reader->section->buildSomeMore(1)) return false;
+      }
+      if (!reader->section->isBuilding() || reader->section->pageCount < 5) return false;
+      reader->section->currentPage = 0;
+      reader->statsTrackingActive = false;
+      reader->refreshStableTextProgress();
+      if (!reader->hasStableTextPosition) return false;
+      // An established book estimate survives a new session's text-pace warmup,
+      // even before this incremental chapter supplies a usable page density.
+      reader->lastBookTimeLeftSeconds = 1800;
+      uint32_t retained = 0;
+      if (!reader->estimateTimeLeftSeconds(true, retained) || retained != 1800) return false;
+      char retainedLabel[24] = {};
+      char expectedLabel[24] = {};
+      formatCompactReadingDuration(1800, expectedLabel, sizeof(expectedLabel));
+      if (!reader->formatTimeLeftLabel(retainedLabel, sizeof(retainedLabel), true) ||
+          std::strcmp(retainedLabel, expectedLabel))
+        return false;
+      reader->refreshCachedTimeLeftEstimate();
+      if (reader->stats.estimatedTimeLeftSeconds != 1800) return false;
+      captureEstimate("book-time-left-warmup");
+      const double start = reader->stableTextPosition;
+      reader->paceSampleWarmupPending = false;
+      for (int page = 1; page <= 3; ++page) {
+        RenderLock lock;
+        reader->pageShownAtMs = millis() - 10000UL;
+        reader->pageTurn(lock, true, "stable_eta_smoke");
+        if (reader->pendingStableReadSeconds != 10 || reader->section->currentPage != page) return false;
+        reader->refreshStableTextProgress();
+        if (page < 3 && (!reader->estimateTimeLeftSeconds(true, retained) || retained != 1800)) return false;
+      }
+      uint32_t actual = 0;
+      const double distance = reader->stableTextPosition - start;
+      if (distance <= 0) return false;
+      const uint32_t expected =
+          static_cast<uint32_t>((reader->stableTextTotal - reader->stableTextPosition) * 30.0 / distance + 0.5);
+      if (!reader->estimateTimeLeftSeconds(true, actual) || actual != expected) return false;
+      captureEstimate("book-time-left-learned");
+      reader->section->suspendBuild();
+      reader->refreshStableTextProgress();
+      uint32_t suspended = 0;
+      if (!reader->hasStableTextPosition || !reader->estimateTimeLeftSeconds(true, suspended) || suspended != actual)
+        return false;
+      reader->section.reset();
+      reader->hasStableTextPosition = false;
+      if (!reader->estimateTimeLeftSeconds(true, retained) || retained != actual) return false;
+      reader->refreshCachedTimeLeftEstimate();
+      if (reader->stats.estimatedTimeLeftSeconds != actual) return false;
+      if (reader->estimateTimeLeftSeconds(false, retained)) return false;  // Never use book ETA as chapter ETA.
+
+      SETTINGS.imageRendering = CrossPointSettings::IMAGES_PLACEHOLDER;
+      reader->syncPageReadingPaceLayout(160, 200);
+      reader->section = std::make_unique<Section>(reader->epub, 0, renderer, "_eta_placeholder_smoke");
+      const auto placeholderSpec = SETTINGS.readerRenderSpec(160, 200, EpubRenderMode::CrossInkDefault);
+      if (!reader->section->createSectionFile(placeholderSpec) || reader->section->pageCount < 5) return false;
+      reader->section->currentPage = 3;
+      reader->refreshStableTextProgress();
+      reader->refreshBookPageEstimate();
+      if (reader->hasStableTextPosition || reader->stableReadingPace.estimate(1000, retained) ||
+          !reader->estimateTimeLeftSeconds(true, retained) || retained != actual)
+        return false;
+      captureEstimate("book-time-left-placeholder-retained");
+      // The first turn warms up the timer. Three fresh turns establish the new page pace.
+      for (int turn = 0; turn < 4; ++turn) reader->recordForwardPagePaceSample(24, "placeholder_eta_smoke");
+      float remainingPages = 0;
+      if (!reader->estimateRemainingTimeLeftPages(true, remainingPages) ||
+          !reader->estimateTimeLeftSeconds(true, retained) ||
+          retained != static_cast<uint32_t>(remainingPages * 24 + 0.5f) || retained == actual)
+        return false;
+      captureEstimate("book-time-left-placeholder-learned");
+      LOG_INF("SMOKE", "Suppress to Placeholder: retained ETA replaced using fresh page pace");
+
+      reader->section.reset();
+      SETTINGS.imageRendering = previousImageRendering;
+      reader->syncPageReadingPaceLayout(160, 200);
+      reader->resetReadingPaceData();
+      if (reader->formatTimeLeftLabel(retainedLabel, sizeof(retainedLabel), true) || retainedLabel[0]) return false;
+      reader->stableReadingPace = {};
+      reader->statsTrackingActive = true;
+      if (!readingPace(*reader)) return false;
+      LOG_INF("SMOKE",
+              "Stable book ETA: retained warmup, fresh handover, missing chapter, saved fallback and reset passed");
+    }
+
+    // Exercise the real ETA path with a chapter count that changes 40 -> 100
+    // between its first two pages. Established book density must survive both
+    // the chapter switch and refresh; historical time cannot override measured pace.
+    if (spineCount > 1) {
+      reader->section = std::make_unique<Section>(reader->epub, 0, renderer);
+      const uint32_t bytes = reader->epub->getCumulativeSpineItemSize(0);
+      if (bytes == 0) return false;
+      reader->bookPageEstimate.observe(spineCount, bytes, 100, 100, 32, true);
+      reader->section->pageCount = 40;
+      reader->section->currentPage = 0;
+      reader->refreshBookPageEstimate();
+      uint32_t first = 0;
+      if (!reader->estimateTimeLeftSeconds(true, first)) return false;
+      // Without a retained value, usable page pace bridges text-pace warmup.
+      reader->lastBookTimeLeftSeconds = 0;
+      reader->hasStableTextPosition = true;
+      reader->stableTextSpine = reader->currentSpineIndex;
+      reader->stableTextPage = reader->section->currentPage;
+      reader->stableTextTotal = 200000;
+      reader->stableTextPosition = 100000;
+      uint32_t provisional = 0;
+      if (!reader->estimateTimeLeftSeconds(true, provisional) || provisional != first) return false;
+      reader->hasStableTextPosition = false;
+      reader->section->pageCount = 100;
+      reader->section->currentPage = 1;
+      reader->refreshBookPageEstimate();
+      uint32_t second = 0;
+      if (!reader->estimateTimeLeftSeconds(true, second) || second > first || first - second > 31) return false;
+      char label[24] = {};
+      if (!reader->formatTimeLeftLabel(label, sizeof(label), true) || !label[0]) return false;
+      // Stable distance and pace must override both chapter estimates and
+      // accumulated historical time (which may include rereading).
+      reader->hasStableTextPosition = true;
+      reader->stableTextSpine = reader->currentSpineIndex;
+      reader->stableTextPage = reader->section->currentPage;
+      reader->stableTextTotal = 200000;
+      reader->stableTextPosition = 100000;
+      reader->stableReadingPace.record(30, 1000);
+      reader->stableReadingPace.record(30, 1000);
+      reader->stableReadingPace.record(30, 1000);
+      reader->stats.totalReadingSeconds = 100000;
+      uint32_t stableSeconds = 0;
+      if (!reader->estimateTimeLeftSeconds(true, stableSeconds) || stableSeconds != 3000) return false;
+      reader->section->pageCount = 400;
+      reader->refreshBookPageEstimate();
+      uint32_t revisedSeconds = 0;
+      if (!reader->estimateTimeLeftSeconds(true, revisedSeconds) || revisedSeconds != stableSeconds) return false;
+      reader->stableTextPosition += 1000;
+      reader->stableReadingPace.record(30, 1000);
+      if (!reader->estimateTimeLeftSeconds(true, revisedSeconds) || revisedSeconds != 2970) return false;
+      reader->hasStableTextPosition = false;
+      // Once the final section is indexed, its known remaining pages take
+      // precedence even when there is no session density to extrapolate from.
+      reader->statsTrackingActive = false;
+      reader->currentSpineIndex = spineCount - 1;
+      reader->bookPageEstimate = {};
+      reader->section->pageCount = 3;
+      reader->section->currentPage = 2;
+      uint32_t finalSeconds = 0;
+      if (!reader->estimateTimeLeftSeconds(true, finalSeconds) || finalSeconds != 30) return false;
+      // Reflow invalidates the old screen-based pace even with history tracking off.
+      reader->bookStatsEnabled = false;
+      reader->paceDirty = false;
+      reader->refreshCachedTimeLeftEstimate();
+      reader->currentSpineIndex = 0;
+      reader->section->pageCount = 20;
+      uint32_t previousChapterSeconds = 0;
+      if (!reader->estimateTimeLeftSeconds(false, previousChapterSeconds)) return false;
+      reader->prepareCurrentSectionForRelayout();
+      if (reader->bookPageEstimate.pagesPerByte() != 0 || reader->stats.averageForwardPageMillis() != 0 ||
+          reader->stats.paceSampleCount != 0 || reader->stats.estimatedTimeLeftSeconds != finalSeconds ||
+          !reader->paceDirty || reader->stats.totalReadingSeconds != 100000)
+        return false;
+      if (!reader->stableReadingPace.estimate(1000, revisedSeconds) || revisedSeconds != 30) return false;
+      reader->finalizeReadingStatsOnExit();
+      const auto saved = BookReadingStats::load(reader->epub->getCachePath());
+      if (saved.averageForwardPageMillis() != 0 || saved.paceSampleCount != 0 ||
+          saved.estimatedTimeLeftSeconds != finalSeconds || saved.totalReadingSeconds != 100000)
+        return false;
+
+      reader->section->pageCount = 25;
+      reader->refreshBookPageEstimate();
+      captureEstimate("book-time-left-relearning");
+      reader->currentSpineIndex = 1;
+      if (reader->estimateTimeLeftSeconds(false, revisedSeconds)) return false;
+      reader->currentSpineIndex = 0;
+      // Skip the first turn after reflow, then require three fresh samples.
+      for (int turn = 0; turn < 3; ++turn) {
+        reader->recordForwardPagePaceSample(24, "pace_smoke_reflow");
+        if (!reader->estimateTimeLeftSeconds(true, revisedSeconds) || revisedSeconds != finalSeconds ||
+            !reader->estimateTimeLeftSeconds(false, revisedSeconds) || revisedSeconds != previousChapterSeconds)
+          return false;
+      }
+      reader->recordForwardPagePaceSample(24, "pace_smoke_reflow");
+      if (!reader->estimateTimeLeftSeconds(true, revisedSeconds) || revisedSeconds == finalSeconds ||
+          !reader->estimateTimeLeftSeconds(false, revisedSeconds) || revisedSeconds == previousChapterSeconds ||
+          reader->stats.averageForwardPageMillis() != 24000)
+        return false;
+      captureEstimate("book-time-left-recalculated");
+
+      // Closing and reopening with inherited global settings must validate saved pace
+      // even when no live section is available to signal that it needs to reflow.
+      reader->section.reset();
+      const auto previousImageRendering = SETTINGS.imageRendering;
+      SETTINGS.imageRendering = CrossPointSettings::IMAGES_DISPLAY;
+      reader->syncPageReadingPaceLayout(160, 200);
+      reader->stats.setAverageForwardPageMillis(24000);
+      reader->stats.paceSampleCount = 10;
+      reader->stats.estimatedTimeLeftSeconds = 1200;
+      const bool savedForReopen = reader->stats.save(reader->epub->getCachePath());
+      if (savedForReopen) reader->stats = BookReadingStats::load(reader->epub->getCachePath());
+      reader->lastBookTimeLeftSeconds = reader->stats.estimatedTimeLeftSeconds;
+      reader->syncPageReadingPaceLayout(160, 200);
+      const bool sameLayout = reader->stats.averageForwardPageMillis() == 24000 && reader->stats.paceSampleCount == 10;
+      SETTINGS.imageRendering = CrossPointSettings::IMAGES_SUPPRESS;
+      reader->syncPageReadingPaceLayout(160, 200);
+      SETTINGS.imageRendering = previousImageRendering;
+      if (!savedForReopen || !sameLayout || reader->stats.averageForwardPageMillis() != 0 ||
+          reader->stats.paceSampleCount != 0 || reader->stats.estimatedTimeLeftSeconds != 1200 ||
+          reader->stats.totalReadingSeconds != 100000)
+        return false;
+
+      reader->statsTrackingActive = true;
+      reader->bookStatsEnabled = true;
+      // Deleting book stats must clear both display fallback and text pace.
+      if (!BookReadingStats::remove(reader->epub->getCachePath())) return false;
+      reader->resetCurrentBookStatsAfterDelete();
+      uint32_t deletedSeconds = 0;
+      if (reader->estimateTimeLeftSeconds(true, deletedSeconds) ||
+          reader->stableReadingPace.estimate(1000, deletedSeconds))
+        return false;
+      if (reader->formatTimeLeftLabel(label, sizeof(label), true) || label[0]) return false;
+
+      // With pages to read and no saved pace, both slots should show the first-estimate placeholder.
+      reader->section = std::make_unique<Section>(reader->epub, 0, renderer);
+      reader->section->pageCount = 4;
+      reader->section->currentPage = 0;
+      const char* calculating = tr(STR_TIME_LEFT_CALCULATING);
+      for (const bool bookEstimate : {true, false}) {
+        if (!reader->formatTimeLeftLabel(label, sizeof(label), bookEstimate) || std::strcmp(label, calculating) != 0)
+          return false;
+      }
+      captureEstimate("book-time-left-calculating");
+      reader->section->currentPage = reader->section->pageCount - 1;
+      if (reader->formatTimeLeftLabel(label, sizeof(label), false) || label[0]) return false;
+      reader->section.reset();
+      reader->pendingRelayoutReposition = false;
+      reader->nextPageNumber = 0;
+      LOG_INF("SMOKE",
+              "Book time-left: chapter opening, stable pace, final page, relearning and first estimate passed");
+    }
 
     // Both shortcut entry points must tolerate a chapter that has not loaded yet.
     for (const auto action :
@@ -194,9 +818,6 @@ struct EpubReaderCompletionSmokeTest {
       reader->handleShortcutAction(static_cast<uint8_t>(action));
       if (reader->section || reader->currentSpineIndex != 0) return false;
     }
-    reader->pageTurn(true, "auto");
-    reader->pageTurn(false, "test");
-
     // Previous-page shortcuts on the plain end screen return to the final page.
     for (const bool homeButton : {false, true}) {
       reader->currentSpineIndex = spineCount;
@@ -218,11 +839,735 @@ struct EpubReaderCompletionSmokeTest {
 };
 std::optional<uint32_t> EpubReaderCompletionSmokeTest::statusAnchor;
 
+// Inspect values after dispatching physical key edges through each real slider loop.
+struct SliderOrientationSmokeTest {
+  static int value(const IntervalSelectionActivity& slider) { return slider.value; }
+  static bool clearsHeader(const IntervalSelectionActivity& slider) {
+    const auto header = slider.pickerHeaderRect();
+    const auto layout = slider.legacyLayout();
+    const auto bar = slider.legacyBarRect();
+    return layout.visible && layout.showSteps && layout.valueY > header.y + header.height &&
+           bar.y - IntervalSelectionLayout::knobOverhang >=
+               layout.valueY + slider.renderer.getLineHeight(UI_12_FONT_ID);
+  }
+  static bool routesTouches(IntervalSelectionActivity& slider) {
+#if CROSSINK_APP_CAP_TOUCH
+    const auto bar = slider.legacyBarRect();
+    const auto layout = slider.legacyLayout();
+    auto& input = slider.mappedInput;
+    const int original = slider.value;
+    const auto tap = [&](const int x, const int y) {
+      input.simulatorInjectTouchDown(x, y);
+      slider.loop();
+      input.simulatorClearInputFrame();
+      input.simulatorInjectTouchRelease(x, y);
+      slider.loop();
+      input.simulatorClearInputFrame();
+    };
+    tap(bar.x + bar.width * 3 / 4, bar.y + bar.height / 2);
+    const int raised = slider.value;
+    const auto safe = UITheme::getInstance().getScreenSafeArea(slider.renderer, false, false);
+    tap(safe.x + safe.width / 8, layout.stepsY + 28);
+    const bool ok = raised > original && slider.value == raised - slider.largeStep;
+    slider.value = original;
+    return ok;
+#else
+    (void)slider;
+    return true;
+#endif
+  }
+  static int value(const EpubReaderPercentSelectionActivity& slider) { return slider.value; }
+  static void enterKeypad(EpubReaderPercentSelectionActivity& slider) { slider.enterKeypad(); }
+  static void open(EpubReaderDrawerActivity& drawer, const ReaderDrawerPane pane, const uint8_t focus) {
+    drawer.openPane(pane);
+    drawer.buttonSliderState.focus = focus;
+    drawer.draft.lineHeightPercent = 100;
+    drawer.draft.wordSpacing = WordSpacing::fromLevel(0);
+    drawer.draft.characterSpacing = 5;
+    drawer.draft.screenMarginVertical = 20;
+    drawer.draft.screenMarginHorizontal = 20;
+    drawer.percent = 5000;
+    drawer.autoPageTurnIntervalSeconds = 30;
+  }
+  static int focus(const EpubReaderDrawerActivity& drawer) { return drawer.buttonSliderState.focus; }
+  static int value(const EpubReaderDrawerActivity& drawer) {
+    switch (drawer.state.pane) {
+      case ReaderDrawerPane::Spacing:
+        return drawer.buttonSliderState.focus == 0 ? drawer.draft.lineHeightPercent
+                                                   : WordSpacing::level(drawer.draft.wordSpacing);
+      case ReaderDrawerPane::Margins:
+        return drawer.buttonSliderState.focus == 0 ? drawer.draft.screenMarginVertical
+                                                   : drawer.draft.screenMarginHorizontal;
+      case ReaderDrawerPane::CharacterSpacing:
+        return drawer.draft.characterSpacing;
+      case ReaderDrawerPane::AutoPageTurn:
+        return drawer.autoPageTurnIntervalSeconds;
+      case ReaderDrawerPane::Percent:
+        return drawer.percent;
+      default:
+        return -1;
+    }
+  }
+};
+
+struct ReaderDrawerLayoutSmokeTest {
+#if CROSSINK_SCALABLE_FONTS
+  template <typename Capture>
+  static bool verifyTextDarkness(const Capture& capture) {
+    RenderLock lock;
+    JsonDocument original;
+    SETTINGS.toJson(original);
+    bool valid = true;
+    const auto settings = buildReaderFontSettingsList(getBaseSettingsList());
+    valid &= std::any_of(settings.begin(), settings.end(), [](const SettingInfo& info) {
+      return settingKeyIs(info, "textDarkness") && info.enumValues.size() == 3;
+    });
+    for (uint8_t level = 0; level <= 2; ++level) {
+      SETTINGS.textDarkness = level;
+      valid &= SETTINGS.saveToFile();
+      SETTINGS.textDarkness = 255;
+      SETTINGS.loadFromFile();
+      valid &= SETTINGS.textDarkness == level;
+    }
+    EpubReaderDrawerActivity drawer(renderer, mappedInputManager, {}, nullptr, 0.0f, 0, 0, false, false, false, false,
+                                    false, false, false, false, true, true, 0, 0, 5, false);
+    drawer.onEnter();
+    drawer.state.tab = ReaderDrawerTab::Font;
+    for (uint8_t level = 0; level <= 2; ++level) {
+      drawer.showEnumOptions(ReaderDrawerCatalogItem::TextDarkness);
+      valid &= drawer.enumOptionValues.size() == 3;
+      drawer.selectEnumOption(level);
+      valid &= drawer.draft.textDarkness == level;
+    }
+    drawer.showEnumOptions(ReaderDrawerCatalogItem::TextDarkness);
+    drawer.render(std::move(lock));
+    capture("text-darkness-menu");
+    drawer.onExit();
+
+    // Test real bitmap and TTF glyphs through the same renderer. Host-only
+    // vectors reconstruct the display's three passes for visual comparison.
+    EpdFont bitmapFont(&bitter_12_regular);
+    constexpr int bitmapId = 29000;
+    renderer.insertFont(bitmapId, EpdFontFamily(&bitmapFont));
+    const int ttfId = sdFontSystem.ensureBuiltInReaderFont(renderer);
+    const int width = renderer.getScreenWidth(), height = renderer.getScreenHeight();
+    const size_t count = static_cast<size_t>(width) * height;
+    const char* output = std::getenv("CROSSINK_SIMULATOR_SMOKE_STATUS_BAR_CAPTURES");
+    for (const int fontId : {bitmapId, ttfId}) {
+      std::vector<uint8_t> previous;
+      for (uint8_t level = 0; level <= 2; ++level) {
+        std::vector<uint8_t> pixels(count, 255), msb(count);
+        {
+          const GfxRenderer::TextDarknessScope darkness(renderer, level);
+          for (const auto plane : {GfxRenderer::BW, GfxRenderer::GRAYSCALE_MSB, GfxRenderer::GRAYSCALE_LSB}) {
+            renderer.setRenderMode(plane);
+            renderer.clearScreen(plane == GfxRenderer::BW ? 0xff : 0x00);
+            renderer.drawText(fontId, 24, 70, "The quick brown fox jumps.");
+            renderer.drawText(fontId, 24, 115, "Smooth curves: a e g o s 012345");
+            for (int y = 0; y < height; ++y) {
+              for (int x = 0; x < width; ++x) {
+                const size_t i = static_cast<size_t>(y) * width + x;
+                const bool black = renderer.isPixelBlack(x, y);
+                if (plane == GfxRenderer::BW)
+                  pixels[i] = black ? 0 : 255;
+                else if (plane == GfxRenderer::GRAYSCALE_MSB)
+                  msb[i] = !black;
+                else if (pixels[i] == 0 && msb[i])
+                  pixels[i] = black ? 170 : 85;
+              }
+            }
+          }
+        }
+        valid &= renderer.getTextDarkness() == 0;
+        valid &= std::find(pixels.begin(), pixels.end(), 85) != pixels.end();
+        if (!previous.empty()) {
+          bool darker = false;
+          for (size_t i = 0; i < count; ++i) {
+            valid &= pixels[i] <= previous[i];
+            darker |= pixels[i] < previous[i];
+          }
+          valid &= darker;
+        }
+        previous = pixels;
+        if (output) {
+          const auto path = std::filesystem::path(output) /
+                            (std::string(fontId == bitmapId ? "bitmap-" : "ttf-") + std::to_string(level) + ".pgm");
+          FILE* file = std::fopen(path.c_str(), "wb");
+          if (!file) {
+            valid = false;
+            continue;
+          }
+          std::fprintf(file, "P5\n%d %d\n255\n", width, height);
+          valid &= std::fwrite(pixels.data(), 1, pixels.size(), file) == pixels.size();
+          std::fclose(file);
+        }
+      }
+    }
+    renderer.setRenderMode(GfxRenderer::BW);
+    renderer.removeFont(bitmapId);
+    SETTINGS.fromJson(original.as<JsonVariantConst>());
+    valid &= SETTINGS.saveToFile();
+    return valid;
+  }
+#endif
+#if CROSSINK_APP_CAP_TOUCH
+  template <typename Capture>
+  static bool verifySettingsBackZones(RenderLock& lock, const Capture& capture) {
+    const auto savedOrientation = renderer.getOrientation();
+    const auto savedInsets = renderer.getViewableInsets();
+    const auto savedTheme = SETTINGS.uiTheme;
+    const auto savedScale = SETTINGS.uiScale;
+    const auto savedStatusSize = SETTINGS.displayStatusBarTextSize;
+    bool valid = true;
+    unsigned cases = 0;
+    for (uint8_t theme = 0; theme < CrossPointSettings::UI_THEME_COUNT; ++theme) {
+      SETTINGS.uiTheme = theme;
+      UITheme::getInstance().reload();
+      for (unsigned orientation = 0; orientation < 4; ++orientation) {
+        for (uint8_t scale = 0; scale < CrossPointSettings::UI_SCALE_COUNT; ++scale) {
+          SETTINGS.uiScale = scale;
+          for (uint8_t statusSize = 0; statusSize < 3; ++statusSize) {
+            SETTINGS.displayStatusBarTextSize = statusSize;
+            renderer.setViewableInsets(orientation % 2 ? ScreenInsets{{{24, 16, 32, 24}}} : ScreenInsets{});
+            renderer.setOrientation(static_cast<GfxRenderer::Orientation>(orientation));
+            SettingsActivity editor(renderer, mappedInputManager);
+            editor.onEnter();
+            editor.enterCategory(2);
+            editor.openSubmenu(SettingAction::ControlsTapsGestures);
+            editor.render(std::move(lock));
+            const auto header = TouchHeaderBackButton::compactHeaderRect(renderer);
+            const auto back = TouchHeaderBackButton::layout(header).touchRect;
+            const auto standardBackHeader = TouchHeaderBackButton::headerRect(renderer, mappedInputManager);
+            valid &= header.y == standardBackHeader.y && header.height == standardBackHeader.height;
+            valid &= header.height == 81 + UITheme::getDisplayStatusBarHeightIncrease();
+            valid &= back.height >= 80 && back.y + back.height < header.y + header.height;
+            valid &= TouchHeaderBackButton::contentTop(renderer, mappedInputManager) == header.y + header.height;
+            const auto arrowBand = [&]() {
+              uint32_t hash = 2166136261u;
+              // Exclude the last rule pixel shared with the Settings tabs.
+              for (int y = header.y; y < header.y + header.height - 1; ++y) {
+                for (int x = header.x; x < header.x + 52; ++x) {
+                  hash = (hash ^ static_cast<uint32_t>(renderer.isPixelBlack(x, y))) * 16777619u;
+                }
+              }
+              return hash;
+            };
+            const uint32_t expectedArrowBand = arrowBand();
+            freeink::ui::Interaction tab;
+            bool found = false;
+            for (int y = header.y; y < renderer.getScreenHeight(); ++y) {
+              if (editor.app.hitPublished(back.x + 10, y, 2 /* Settings category tab */, tab)) {
+                found = true;
+                break;
+              }
+            }
+            // The larger back target lives inside the taller header, above the tabs.
+            const bool geometry = found && tab.value == 0 && tab.rect.y >= header.y + 80;
+            if (!geometry)
+              LOG_ERR("SMOKE", "Settings geometry: found=%d tab=%d,%d back=%d", found, tab.value, tab.rect.y, back.y);
+            valid &= geometry;
+            if (found) {
+              // At the quiet right edge, header and tab rules must form one
+              // continuous divider band, not two rules with blank rows between.
+              const int x = header.x + header.width - 10;
+              unsigned dividerBands = 0;
+              bool inDivider = false;
+              for (int y = header.y + header.height / 2; y <= tab.rect.y; ++y) {
+                const bool black = renderer.isPixelBlack(x, y);
+                if (black && !inDivider) ++dividerBands;
+                inDivider = black;
+              }
+              if (dividerBands > 1)
+                LOG_ERR("SMOKE", "Settings divider bands=%u x=%d y=%d..%d", dividerBands, x,
+                        header.y + header.height / 2, tab.rect.y);
+              // Classic and RoundedRaff intentionally omit the header rule.
+              valid &= dividerBands <= 1;
+            }
+            const auto tap = [&](int x, int y) {
+              mappedInputManager.simulatorInjectTouchDown(x, y);
+              editor.loop();
+              mappedInputManager.simulatorClearInputFrame();
+              mappedInputManager.simulatorInjectTouchRelease(x, y);
+              editor.loop();
+              mappedInputManager.simulatorClearInputFrame();
+            };
+            if (found) {
+              // The lower-right header edge must go Back rather than select Display.
+              tap(back.x + 79, tab.rect.y - 2);
+              if (editor.selectedCategoryIndex != 2 || editor.activeSubmenu != SettingAction::None)
+                LOG_ERR("SMOKE", "Settings back result: category=%d submenu=%d tap=%d,%d", editor.selectedCategoryIndex,
+                        static_cast<int>(editor.activeSubmenu), back.x + 79, tab.rect.y - 2);
+              valid &= editor.selectedCategoryIndex == 2 && editor.activeSubmenu == SettingAction::None;
+              editor.openSubmenu(SettingAction::ControlsTapsGestures);
+              editor.render(std::move(lock));
+              // The end of the visible heading is also part of the Back target.
+              const int titleEnd = TouchHeaderBackButton::layout(header).titleX +
+                                   renderer.getTextWidth(UI_12_FONT_ID, tr(STR_SETTINGS_TITLE), EpdFontFamily::BOLD) -
+                                   1;
+              tap(titleEnd, tab.rect.y - 32);
+              valid &= editor.selectedCategoryIndex == 2 && editor.activeSubmenu == SettingAction::None;
+              editor.render(std::move(lock));
+              if (scale == 0 && statusSize == 0) {
+                capture("settings-back-theme-" + std::to_string(theme) + "-orientation-" + std::to_string(orientation));
+              }
+              tap(tab.rect.x + tab.rect.width / 2, tab.rect.y + tab.rect.height / 2);
+              valid &= editor.selectedCategoryIndex == 0;
+            }
+            editor.onExit();
+            const auto verifyScreen = [&](Activity& screen, const char* name) {
+              renderer.setOrientation(static_cast<GfxRenderer::Orientation>(orientation));
+              screen.onEnter();
+              screen.render(std::move(lock));
+              if (arrowBand() != expectedArrowBand) {
+                LOG_ERR("SMOKE", "Back header shifted on %s: theme=%u orientation=%u scale=%u status=%u", name, theme,
+                        orientation, scale, statusSize);
+                valid = false;
+              }
+              if (scale == 0 && statusSize == 0 && theme == CrossPointSettings::DASHBOARD) {
+                capture(std::string("back-header-") + name + "-orientation-" + std::to_string(orientation));
+              }
+              screen.onExit();
+              renderer.setOrientation(static_cast<GfxRenderer::Orientation>(orientation));
+            };
+            {
+              AboutActivity screen(renderer, mappedInputManager);
+              verifyScreen(screen, "about");
+            }
+            {
+              KeyboardLayoutsActivity screen(renderer, mappedInputManager);
+              verifyScreen(screen, "keyboard-layouts");
+            }
+            {
+              NetworkModeSelectionActivity screen(renderer, mappedInputManager);
+              verifyScreen(screen, "file-transfer");
+            }
+            {
+              DictionarySelectActivity screen(renderer, mappedInputManager);
+              verifyScreen(screen, "dictionary");
+            }
+            {
+              OpdsServerListActivity screen(renderer, mappedInputManager);
+              verifyScreen(screen, "opds-servers");
+            }
+            {
+              OptionSelectionActivity screen(renderer, mappedInputManager, "HeaderOptions", StrId::STR_LANGUAGE,
+                                             {"First", "Second"}, 0, false, true);
+              verifyScreen(screen, "options");
+            }
+            {
+              SavedItemsHomeActivity screen(renderer, mappedInputManager);
+              verifyScreen(screen, "saved-items");
+            }
+            {
+              XtcReaderMenuActivity screen(renderer, mappedInputManager, "Short XTC title", true, false, true, true, 0,
+                                           {});
+              verifyScreen(screen, "xtc-menu");
+            }
+            {
+              XtcReaderMenuActivity screen(
+                  renderer, mappedInputManager,
+                  "A very long XTC book title that needs to wrap across multiple lines without "
+                  "making its Back header taller than Settings or other reader screens",
+                  true, false, true, true, 0, {});
+              verifyScreen(screen, "xtc-menu-long-title");
+            }
+            ++cases;
+            if (!valid) {
+              LOG_ERR("SMOKE", "Settings back zone failed: theme=%u orientation=%u scale=%u status=%u", theme,
+                      orientation, scale, statusSize);
+              break;
+            }
+          }
+        }
+      }
+    }
+    SETTINGS.uiTheme = savedTheme;
+    SETTINGS.uiScale = savedScale;
+    SETTINGS.displayStatusBarTextSize = savedStatusSize;
+    UITheme::getInstance().reload();
+    renderer.setViewableInsets(savedInsets);
+    renderer.setOrientation(savedOrientation);
+    LOG_INF("SMOKE", "Back header consistency checked: %u configurations across 10 screens", cases);
+    return valid;
+  }
+#endif
+
+#if CROSSINK_SCALABLE_FONTS
+  template <typename Capture>
+  static bool verifyPublisherBodyFont(RenderLock& lock, Epub& book, Section& section, const uint8_t mode,
+                                      const Capture& capture) {
+    const auto family = section.publisherBodyFontFamily();
+    if (family != CssParser::hashFontFamily("Publisher Body")) return false;
+    auto borrowedBook = std::shared_ptr<Epub>(&book, [](Epub*) {});
+    EpubReaderDrawerActivity editor(renderer, mappedInputManager, borrowedBook, nullptr, 0.0f, 0, 0, false, false,
+                                    false, false, false, false, false, false, true, true, 0, 0, 5, false);
+    struct Probe {
+      uint32_t family;
+      unsigned calls = 0;
+    } probe{family};
+    editor.setPublisherBodyFontProbe(
+        [](void* context) {
+          auto& probe = *static_cast<Probe*>(context);
+          ++probe.calls;
+          return probe.family;
+        },
+        &probe);
+    const auto requestedBeforeMenu = bookFontSystem.requestedFaces();
+    const auto loadedBeforeMenu = bookFontSystem.loadedFaces();
+    editor.onEnter();
+    editor.render(std::move(lock));
+    if (probe.calls) return false;
+    editor.openPane(ReaderDrawerPane::ReaderFont);
+    editor.render(std::move(lock));
+    char buffer[64];
+    bool valid = editor.publisherBodyFontActive() == (mode == 2) && probe.calls == (mode == 2 ? 1U : 0U) &&
+                 bookFontSystem.requestedFaces() == requestedBeforeMenu &&
+                 bookFontSystem.loadedFaces() == loadedBeforeMenu;
+    if (mode == 2) {
+      valid &= std::strcmp(editor.rowValue(ReaderDrawerCatalogItem::FontFamily, buffer, sizeof(buffer)), "Bitter") == 0;
+      // A disabled row publishes no touch target, and direct/button activation is inert.
+      freeink::ui::Interaction hit;
+      for (int y = 0; y < renderer.getScreenHeight(); y += 2) {
+        if (editor.app.hitPublished(renderer.getScreenWidth() / 2, y, EpubReaderDrawerActivity::ACTION_ROW, hit) &&
+            hit.value == 0)
+          valid = false;
+      }
+      editor.activateRow(ReaderDrawerCatalogItem::FontFamily);
+      valid &= editor.state.pane == ReaderDrawerPane::ReaderFont;
+      capture("publisher-body-font-" + std::to_string(renderer.getOrientation()));
+      editor.draft.publisherFonts = 0;
+      valid &= !editor.publisherBodyFontActive();
+      editor.draft.publisherFonts = 2;
+      editor.draft.embeddedStyle = false;
+      valid &= !editor.publisherBodyFontActive();
+      editor.draft.embeddedStyle = true;
+      editor.draft.epubRenderMode = static_cast<uint8_t>(EpubRenderMode::Light);
+      valid &= !editor.publisherBodyFontActive();
+      editor.draft.epubRenderMode = 0;
+    }
+    editor.draft.publisherFonts = 0;
+    editor.render(std::move(lock));
+    freeink::ui::Interaction fallbackHit;
+    bool fallbackTouchable = false;
+    for (int y = 0; y < renderer.getScreenHeight(); y += 2) {
+      if (editor.app.hitPublished(renderer.getScreenWidth() / 2, y, EpubReaderDrawerActivity::ACTION_ROW,
+                                  fallbackHit) &&
+          fallbackHit.value == 0)
+        fallbackTouchable = true;
+    }
+    valid &= fallbackTouchable;
+    editor.publisherBodyFontName[0] = '\0';
+    editor.publisherBodyFontNameResolved = false;
+    probe.family = CssParser::hashFontFamily("Missing Body");
+    editor.draft.publisherFonts = 2;
+    editor.resolvePublisherBodyFontName();
+    valid &= !editor.publisherBodyFontActive();
+    editor.onExit();
+    return valid;
+  }
+#endif
+  template <typename Capture>
+  static bool verifyImageDisplay(const Capture& capture) {
+    JsonDocument original;
+    SETTINGS.toJson(original);
+    bool valid = true;
+    const SettingInfo* images = nullptr;
+    const auto settings = getBaseSettingsList();
+    for (const auto& setting : settings) {
+      if (settingKeyIs(setting, "imageGrayscale")) return false;
+      if (settingKeyIs(setting, "imageRendering")) images = &setting;
+    }
+    if (!images || images->enumValues.size() != ImageDisplayMode::Count || !images->valueGetter || !images->valueSetter)
+      return false;
+
+    // Released global settings, including hidden/placeholder with grayscale off.
+    for (uint8_t rendering = 0; rendering < 3; ++rendering) {
+      for (uint8_t grayscale = 0; grayscale < 2; ++grayscale) {
+        JsonDocument legacy;
+        legacy["imageRendering"] = rendering;
+        legacy["imageGrayscale"] = grayscale;
+        SETTINGS.fromJson(legacy.as<JsonVariantConst>());
+        valid &= images->valueGetter() == ImageDisplayMode::selected(rendering, grayscale);
+        JsonDocument saved;
+        SETTINGS.toJson(saved);
+        valid &= saved["imageRendering"].as<int>() == rendering && saved["imageGrayscale"].as<int>() == grayscale;
+        valid &= SETTINGS.saveToFile();
+        SETTINGS.imageRendering = 0;
+        SETTINGS.imageGrayscale = 1;
+        SETTINGS.loadFromFile();
+        valid &= SETTINGS.imageRendering == rendering && SETTINGS.imageGrayscale == grayscale;
+      }
+    }
+    for (uint8_t mode = 0; mode < ImageDisplayMode::Count; ++mode) {
+      images->valueSetter(mode);
+      valid &= images->valueGetter() == mode;
+      const uint8_t rendering = mode == ImageDisplayMode::Placeholder ? 1 : mode == ImageDisplayMode::Hidden ? 2 : 0;
+      valid &= SETTINGS.imageRendering == rendering;
+      if (rendering == 0) valid &= SETTINGS.imageGrayscale == (mode == ImageDisplayMode::Grayscale);
+    }
+    images->valueSetter(ImageDisplayMode::BlackAndWhite);
+    {
+      RenderLock lock;
+      SettingsActivity menu(renderer, mappedInputManager);
+      menu.onEnter();
+      menu.selectedCategoryIndex = 1;
+      menu.setCurrentSettingsForCategory();
+      const auto it = std::find_if(menu.currentSettings->begin(), menu.currentSettings->end(),
+                                   [](const SettingInfo& setting) { return settingKeyIs(setting, "imageRendering"); });
+      valid &= it != menu.currentSettings->end();
+      if (it != menu.currentSettings->end()) {
+        menu.selectedSettingIndex = 1 + static_cast<int>(std::distance(menu.currentSettings->begin(), it));
+        menu.render(std::move(lock));
+        menu.toggleCurrentSetting();
+        valid &= menu.optionPopup.isActive() && menu.optionPopup.simulatorSelectedIndex() == 1 &&
+                 std::strcmp(menu.optionPopup.simulatorOptionLabel(1), tr(STR_IMAGES_DISPLAY_BW)) == 0;
+        menu.render(std::move(lock));
+        capture("image-display-settings");
+      }
+      menu.onExit();
+
+      EpubReaderDrawerActivity drawer(renderer, mappedInputManager, {}, nullptr, 0.0f, 0, 0, false, false, false, false,
+                                      false, false, false, false, true, true, 0, 0, 5, false);
+      drawer.onEnter();
+      drawer.state.tab = ReaderDrawerTab::Layout;
+      drawer.showEnumOptions(ReaderDrawerCatalogItem::Images);
+      drawer.selectEnumOption(ImageDisplayMode::Grayscale);
+      for (const auto mode : {ImageDisplayMode::Grayscale, ImageDisplayMode::BlackAndWhite,
+                              ImageDisplayMode::Placeholder, ImageDisplayMode::Hidden, ImageDisplayMode::Placeholder}) {
+        const auto previousRendering = drawer.draft.imageRendering;
+        drawer.changeMask = ReaderSettingsChangeMask::None;
+        drawer.showEnumOptions(ReaderDrawerCatalogItem::Images);
+        valid &= drawer.enumOptionValues.size() == ImageDisplayMode::Count;
+        drawer.selectEnumOption(mode);
+        valid &= ImageDisplayMode::selected(drawer.draft.imageRendering, drawer.draft.imageGrayscale) == mode;
+        valid &= hasReaderSettingsChange(drawer.changeMask, ReaderSettingsChangeMask::Relayout) ==
+                 (drawer.draft.imageRendering != previousRendering);
+      }
+      drawer.showEnumOptions(ReaderDrawerCatalogItem::Images);
+      drawer.selectEnumOption(ImageDisplayMode::BlackAndWhite);
+      drawer.showEnumOptions(ReaderDrawerCatalogItem::Images);
+      valid &= drawer.enumOptionSelectedIndex == 1;
+      char label[32];
+      valid &= std::strcmp(drawer.rowValue(ReaderDrawerCatalogItem::Images, label, sizeof(label)),
+                           tr(STR_IMAGES_DISPLAY_BW)) == 0;
+      drawer.render(std::move(lock));
+      capture("image-display-reader");
+      drawer.onExit();
+    }
+    SETTINGS.fromJson(original.as<JsonVariantConst>());
+    valid &= SETTINGS.saveToFile();
+    return valid;
+  }
+
+  template <typename Capture>
+  static bool verifyPreview(const Capture& capture) {
+#if CROSSINK_APP_READER_SAMPLE_PREVIEW
+    return true;
+#else
+    const auto savedInsets = renderer.getViewableInsets();
+    const auto savedOrientation = renderer.getOrientation();
+    const auto savedMargin = SETTINGS.screenMarginHorizontal;
+    const auto savedAlignment = SETTINGS.paragraphAlignment;
+    renderer.setViewableInsets(ScreenInsets{{{21, 7, 32, 13}}});
+    bool valid = true;
+    for (const auto orientation : {GfxRenderer::Portrait, GfxRenderer::PortraitInverted,
+                                   GfxRenderer::LandscapeClockwise, GfxRenderer::LandscapeCounterClockwise}) {
+      renderer.setOrientation(orientation);
+      for (const uint8_t margin : {12, 48}) {
+        SETTINGS.screenMarginHorizontal = margin;
+        sdFontSystem.ensureLoaded(renderer);
+        const int fontId = SETTINGS.getReaderFontId();
+        int top, right, bottom, left;
+        renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
+        const int clockReservation = ReaderUtils::getTopStatusBarReservedHeight(renderer);
+        const int y =
+            top + std::max(static_cast<int>(SETTINGS.screenMarginVertical),
+                           clockReservation > 0 ? clockReservation + ReaderUtils::TOP_STATUS_BAR_TEXT_PADDING : 0);
+        const int width = renderer.getScreenWidth() - left - right - margin * 2;
+        for (const auto alignment : {CssTextAlign::Left, CssTextAlign::Right}) {
+          SETTINGS.paragraphAlignment = static_cast<uint8_t>(alignment);
+          BlockStyle style;
+          style.alignment = alignment;
+          const int wordX = alignment == CssTextAlign::Left
+                                ? 0
+                                : width - renderer.getTextAdvanceX(fontId, "Preview", EpdFontFamily::REGULAR);
+          auto block = std::make_shared<TextBlock>(
+              std::vector<std::string>{"Preview"}, std::vector<int16_t>{static_cast<int16_t>(wordX)},
+              std::vector<EpdFontFamily::Style>{EpdFontFamily::REGULAR}, std::vector<uint8_t>{},
+              std::vector<uint16_t>{}, std::vector<uint16_t>{}, std::vector<uint8_t>{}, std::vector<bool>{false},
+              style);
+          Page page;
+          page.elements.push_back(std::make_unique<PageLine>(block, 0, 0));
+          auto model = std::make_unique<TouchReaderPreviewModel>();
+          valid &= model->capture(page, renderer, fontId, SETTINGS.lineHeightPercent, left + margin, y);
+          EpubReaderDrawerActivity editor(renderer, mappedInputManager, {}, model.get(), 0.0f, 0, 0, false, false,
+                                          false, false, false, false, false, false, true, true, 0, 0, 5, false);
+          editor.onEnter();
+          const auto bounds = [&]() {
+            const auto area = editor.previewBounds();
+            std::array<int, 4> result{renderer.getScreenWidth(), renderer.getScreenHeight(), -1, -1};
+            for (int py = 0; py < area.bottom(); ++py) {
+              for (int px = 0; px < renderer.getScreenWidth(); ++px) {
+                if (!renderer.isPixelBlack(px, py)) continue;
+                result[0] = std::min(result[0], px);
+                result[1] = std::min(result[1], py);
+                result[2] = std::max(result[2], px);
+                result[3] = std::max(result[3], py);
+              }
+            }
+            return result;
+          };
+          const auto draw = [&]() {
+            renderer.clearScreen();
+            editor.previewDirty = true;
+            std::optional<FontCacheManager::PrewarmScope> prewarm;
+            int previewFontId;
+            return editor.renderPreview(previewFontId, prewarm);
+          };
+          const std::string stem = "reader-preview-o-" + std::to_string(orientation) + "-margin-" +
+                                   std::to_string(margin) + "-align-" + std::to_string(static_cast<int>(alignment));
+          valid &= draw();
+          const auto source = bounds();
+          capture(stem + "-source");
+          // A rebuilt font uses the reflow path even at the original point size.
+          // Its page edges must still match the captured reader layout.
+          editor.previewFontMetricsChanged = true;
+          valid &= draw();
+          const auto reflow = bounds();
+          const bool sameBounds = source[2] >= source[0] && source == reflow;
+          if (!sameBounds) {
+            LOG_ERR("SMOKE", "%s moved from x=%d..%d to x=%d..%d after preview reflow", stem.c_str(), source[0],
+                    source[2], reflow[0], reflow[2]);
+          }
+          valid &= sameBounds;
+          capture(stem + "-reflow");
+          editor.draft.readerFontPointSize += 2;
+          valid &= draw();
+          valid &= bounds()[2] >= bounds()[0];
+          capture(stem + "-larger-font");
+          editor.onExit();
+        }
+      }
+    }
+    SETTINGS.screenMarginHorizontal = savedMargin;
+    SETTINGS.paragraphAlignment = savedAlignment;
+    renderer.setViewableInsets(savedInsets);
+    renderer.setOrientation(savedOrientation);
+    return valid;
+#endif
+  }
+
+  template <typename Capture>
+  static bool verify(RenderLock& lock, const Capture& capture) {
+    namespace fui = freeink::ui;
+    const auto savedScale = SETTINGS.uiScale;
+    const auto savedOrientation = renderer.getOrientation();
+    bool valid = verifyPreview(capture);
+    for (const auto orientation :
+         {GfxRenderer::Portrait, GfxRenderer::LandscapeClockwise, GfxRenderer::LandscapeCounterClockwise}) {
+      renderer.setOrientation(orientation);
+      for (uint8_t scale = 0; scale < CrossPointSettings::UI_SCALE_COUNT; ++scale) {
+        SETTINGS.uiScale = scale;
+        EpubReaderDrawerActivity editor(renderer, mappedInputManager, {}, nullptr, 0.0f, 0, 0, false, false, false,
+                                        false, false, false, false, false, true, true, 0, 0, 5, false);
+        editor.onEnter();
+        editor.openPane(ReaderDrawerPane::ReaderFont);
+        valid &= editor.paneRows.size() == 4;  // This regression needs an installed TTF family.
+        const auto stem = "reader-font-o-" + std::to_string(orientation) + "-scale-" + std::to_string(scale);
+        const auto checkRows = [&]() {
+          fui::Interaction tab;
+          if (!editor.app.hitPublished(renderer.getScreenWidth() / 10, renderer.getScreenHeight() - 28,
+                                       editor.ACTION_TAB, tab))
+            return false;
+          bool found = false;
+          for (int y = 0; y < renderer.getScreenHeight(); ++y) {
+            fui::Interaction row;
+            if (!editor.app.hitPublished(renderer.getScreenWidth() / 2, y, editor.ACTION_ROW, row)) continue;
+            found = true;
+            if (row.rect.bottom() > tab.rect.y) {
+              LOG_ERR("SMOKE", "Reader row %d ends at %d, past navigation at %d", row.value, row.rect.bottom(),
+                      tab.rect.y);
+              return false;
+            }
+          }
+          return found;
+        };
+        renderer.clearScreen();
+        editor.render(std::move(lock));
+        valid &= checkRows();
+        capture(stem + "-top");
+#if CROSSINK_APP_CAP_TOUCH
+        if (editor.visibleRows < static_cast<int>(editor.paneRows.size())) {
+          const int x = renderer.getScreenWidth() / 2;
+          const int y = renderer.getScreenHeight() - 100;
+          mappedInputManager.simulatorInjectTouchDown(x, y);
+          editor.loop();
+          mappedInputManager.simulatorClearInputFrame();
+          mappedInputManager.simulatorInjectTouchRelease(x, y - 100);
+          editor.loop();
+          mappedInputManager.simulatorClearInputFrame();
+          editor.render(std::move(lock));
+          valid &= checkRows() && editor.state.paneTopIndex > 0;
+          capture(stem + "-swipe");
+          editor.scrollBy(-100);
+          editor.render(std::move(lock));
+        }
+#endif
+        // Traverse the production button path to bring the final row into view.
+        for (int i = 0; i < 3; ++i) {
+          mappedInputManager.simulatorInjectRelease(mappedInputManager.menuButton(MappedInputManager::Button::Down));
+          editor.loop();
+          mappedInputManager.simulatorClearInputFrame();
+          editor.render(std::move(lock));
+          valid &= checkRows() && editor.simulatorFocusedRowVisible();
+        }
+        capture(stem + "-last");
+        // Find the published TTF target and activate it through touch routing.
+        fui::Interaction ttf;
+        bool foundTtf = false;
+        for (int y = 0; y < renderer.getScreenHeight(); ++y) {
+          if (editor.app.hitPublished(renderer.getScreenWidth() / 2, y, editor.ACTION_ROW, ttf) && ttf.value == 3) {
+            foundTtf = true;
+            break;
+          }
+        }
+        valid &= foundTtf;
+#if CROSSINK_APP_CAP_TOUCH
+        if (foundTtf) {
+          const int x = ttf.rect.x + ttf.rect.width / 2;
+          const int y = ttf.rect.y + ttf.rect.height / 2;
+          mappedInputManager.simulatorInjectTouchDown(x, y);
+          editor.loop();
+          mappedInputManager.simulatorClearInputFrame();
+          mappedInputManager.simulatorInjectTouchRelease(x, y);
+          editor.loop();
+          mappedInputManager.simulatorClearInputFrame();
+          valid &= editor.state.pane == ReaderDrawerPane::TtfRendering;
+          editor.render(std::move(lock));
+          valid &= checkRows();
+          capture(stem + "-ttf");
+          editor.scrollBy(100);
+          editor.render(std::move(lock));
+          valid &= checkRows() && editor.state.paneTopIndex ==
+                                      std::max(0, static_cast<int>(editor.paneRows.size()) - editor.visibleRows);
+          capture(stem + "-ttf-last");
+        }
+#endif
+        editor.onExit();
+      }
+    }
+    SETTINGS.uiScale = savedScale;
+    renderer.setOrientation(savedOrientation);
+    return valid;
+  }
+};
+
 // Detached activities exercise real popup callbacks and fixed/flowing readers
 // while the smoke runner holds the render mutex.
 struct StatusBarFeatureSmokeTest {
   using Capture = std::function<void(const std::string&)>;
-  static bool open(StatusBarSettingsActivity& editor) {
+  // Taps or confirms the selected row; false only when a touch row could not be found.
+  static bool press(StatusBarSettingsActivity& editor) {
 #if CROSSINK_APP_CAP_TOUCH
     if (mappedInputManager.hasTouchHardware()) {
       freeink::ui::Interaction hit;
@@ -238,7 +1583,7 @@ struct StatusBarFeatureSmokeTest {
         mappedInputManager.simulatorInjectTouchRelease(x, tapY);
         editor.loop();
         mappedInputManager.simulatorClearInputFrame();
-        return editor.optionPopup.isActive();
+        return true;
       }
       return false;
     }
@@ -249,13 +1594,17 @@ struct StatusBarFeatureSmokeTest {
     mappedInputManager.simulatorInjectRelease(MappedInputManager::Button::Confirm);
     editor.loop();
     mappedInputManager.simulatorClearInputFrame();
-    return editor.optionPopup.isActive();
+    return true;
   }
+  static bool open(StatusBarSettingsActivity& editor) { return press(editor) && editor.optionPopup.isActive(); }
+  // Toggle rows flip in place without opening a popup.
+  static bool flip(StatusBarSettingsActivity& editor) { return press(editor) && !editor.optionPopup.isActive(); }
   static bool choose(StatusBarSettingsActivity& editor, int index, RenderLock& lock) {
     editor.render(std::move(lock));
 #if CROSSINK_APP_CAP_TOUCH
     if (mappedInputManager.hasTouchHardware()) {
       const auto hit = editor.optionPopup.simulatorOptionRect(index);
+      if (hit.width <= 0 || hit.height <= 0) return false;
       mappedInputManager.simulatorInjectTouchDown(hit.x + hit.width / 2, hit.y + hit.height / 2);
       editor.loop();
       mappedInputManager.simulatorClearInputFrame();
@@ -287,7 +1636,9 @@ struct StatusBarFeatureSmokeTest {
       return hash;
     };
     const int chapterIndex = halClock.isAvailable() ? 8 : 6;
-    const int emptyIndex = chapterIndex + 3;
+    const int sessionWpmIndex = chapterIndex + 3;
+    const int bookWpmIndex = sessionWpmIndex + 1;
+    const int emptyIndex = bookWpmIndex + 1;
     for (const auto position : {ReaderStatusBarPosition::Top, ReaderStatusBarPosition::Bottom}) {
       auto config = ReaderStatusBarConfig{};
       config.slots[0] = ReaderStatusBarItem::BookProgressPercentage;
@@ -309,20 +1660,71 @@ struct StatusBarFeatureSmokeTest {
       editor.render(std::move(lock));
       capture(stem);
       if (SETTINGS.readerStatusBar(position).slots[0] != ReaderStatusBarItem::ChapterProgressPercentage) return false;
-      if (!open(editor) || !choose(editor, mappedInputManager.hasTouchHardware() ? emptyIndex : 3, lock)) return false;
+      if (!open(editor) || !choose(editor, mappedInputManager.hasTouchHardware() ? emptyIndex : 5, lock)) return false;
       if (SETTINGS.readerStatusBar(position).slots[0] != ReaderStatusBarItem::Empty) return false;
       editor.render(std::move(lock));
       editor.render(std::move(lock));
       if (!open(editor) ||
           !choose(editor, mappedInputManager.hasTouchHardware() ? chapterIndex : chapterIndex + 1, lock))
         return false;
-      editor.onExit();
-      if (!SETTINGS.loadFromFile() ||
-          SETTINGS.readerStatusBar(position).slots[0] != ReaderStatusBarItem::ChapterProgressPercentage)
+      if (!open(editor) ||
+          std::strcmp(editor.optionPopup.simulatorOptionLabel(sessionWpmIndex), tr(STR_STATUS_BAR_SESSION_WPM)) ||
+          !choose(editor, mappedInputManager.hasTouchHardware() ? sessionWpmIndex : 3, lock))
         return false;
+      editor.render(std::move(lock));
+      capture(std::string(stem) + "-session-wpm");
+      editor.onExit();
+      if (!SETTINGS.loadFromFile() || SETTINGS.readerStatusBar(position).slots[0] != ReaderStatusBarItem::SessionWpm)
+        return false;
+      // A tracked session starts with a placeholder and then draws the numeric pace.
+      // Readers without a session must still leave the item blank.
+      ReaderStatusBarContent pace;
+      auto titleReference = SETTINGS.readerStatusBar(position);
+      titleReference.slots[0] = ReaderStatusBarItem::TitleBook;
+      const auto drawPace = [&](const ReaderStatusBarConfig* overrideConfig = nullptr) {
+        renderer.clearScreen();
+        GUI.drawReaderStatusBar(renderer, position, pace, overrideConfig);
+        return framebufferHash();
+      };
+      const auto noSessionHash = drawPace();
+      if (noSessionHash != drawPace(&titleReference)) return false;
+      pace.sessionWpm = 0;
+      const auto pendingHash = drawPace();
+      pace.bookTitle = tr(STR_STATUS_BAR_WPM_PENDING);
+      if (pendingHash == noSessionHash || pendingHash != drawPace(&titleReference)) return false;
+      pace.sessionWpm = 245;
+      const auto numericHash = drawPace();
+      char numericPace[24];
+      snprintf(numericPace, sizeof(numericPace), tr(STR_STATUS_BAR_WPM_FORMAT), 245UL);
+      pace.bookTitle = numericPace;
+      if (numericHash == pendingHash || numericHash != drawPace(&titleReference)) return false;
+      editor.onEnter();
+      editor.selectedIndex = position == ReaderStatusBarPosition::Top ? 0 : 1;
+      editor.handleSelection();
+      editor.render(std::move(lock));
+      if (!open(editor) ||
+          std::strcmp(editor.optionPopup.simulatorOptionLabel(bookWpmIndex), tr(STR_STATUS_BAR_BOOK_WPM)) ||
+          !choose(editor, mappedInputManager.hasTouchHardware() ? bookWpmIndex : 1, lock))
+        return false;
+      editor.render(std::move(lock));
+      capture(std::string(stem) + "-book-wpm");
+      editor.onExit();
+      if (!SETTINGS.loadFromFile() || SETTINGS.readerStatusBar(position).slots[0] != ReaderStatusBarItem::BookWpm)
+        return false;
+      // Book WPM must read its own value even when session WPM is available.
+      pace.bookTitle = nullptr;
+      if (drawPace() != drawPace(&titleReference)) return false;
+      pace.bookWpm = 0;
+      pace.bookTitle = tr(STR_STATUS_BAR_WPM_PENDING);
+      if (drawPace() != drawPace(&titleReference)) return false;
+      pace.bookWpm = 220;
+      snprintf(numericPace, sizeof(numericPace), tr(STR_STATUS_BAR_WPM_FORMAT), 220UL);
+      pace.bookTitle = numericPace;
+      if (drawPace() != drawPace(&titleReference)) return false;
       // Compare actual glyph pixels against the existing book-percentage formatter.
       // Different book/chapter values catch accidentally rendering the book value.
       config = SETTINGS.readerStatusBar(position);
+      config.slots[0] = ReaderStatusBarItem::ChapterProgressPercentage;
       ReaderStatusBarContent content;
       content.bookProgress = 75.12f;
       content.chapterProgress = 35.25f;
@@ -354,6 +1756,51 @@ struct StatusBarFeatureSmokeTest {
     }
     return true;
   }
+  // Rows after the seven slots and five option rows: Center Status Bar, then Separator.
+  static bool centeredBar(RenderLock& lock, const Capture& capture) {
+    constexpr int centerRow = 12;
+    constexpr int separatorRow = 13;
+    const auto original = SETTINGS.readerStatusBar(ReaderStatusBarPosition::Bottom);
+    auto config = ReaderStatusBarConfig{};
+    config.slots = {ReaderStatusBarItem::TimeLeftChapter,
+                    ReaderStatusBarItem::Empty,
+                    ReaderStatusBarItem::Empty,
+                    ReaderStatusBarItem::TitleChapter,
+                    ReaderStatusBarItem::ChapterPageCount,
+                    ReaderStatusBarItem::BookProgressPercentage,
+                    ReaderStatusBarItem::Empty};
+    SETTINGS.setReaderStatusBar(ReaderStatusBarPosition::Bottom, config);
+    StatusBarSettingsActivity editor(renderer, mappedInputManager, true);
+    editor.onEnter();
+    editor.selectedIndex = 1;
+    editor.handleSelection();
+    if (editor.visibleItemCount != centerRow + 1) return false;
+    editor.selectedIndex = centerRow;
+    editor.render(std::move(lock));
+    editor.render(std::move(lock));
+    capture("centered-settings-off");
+    if (!flip(editor) || !SETTINGS.readerStatusBar(ReaderStatusBarPosition::Bottom).centered) return false;
+    if (editor.visibleItemCount != separatorRow + 1) return false;
+    editor.selectedIndex = separatorRow;
+    editor.render(std::move(lock));
+    editor.render(std::move(lock));
+    capture("centered-settings-on");
+    if (!open(editor)) return false;
+    editor.render(std::move(lock));
+    capture("centered-separator-picker");
+    if (std::strcmp(editor.optionPopup.simulatorOptionLabel(1), "\xE2\x80\x93") != 0) return false;
+    if (std::strcmp(editor.optionPopup.simulatorOptionLabel(3), "\xC2\xB7") != 0) return false;
+    if (!choose(editor, 3, lock)) return false;
+    editor.render(std::move(lock));
+    editor.render(std::move(lock));
+    capture("centered-settings-middle-dot");
+    editor.onExit();
+    if (!SETTINGS.loadFromFile()) return false;
+    const auto saved = SETTINGS.readerStatusBar(ReaderStatusBarPosition::Bottom);
+    SETTINGS.setReaderStatusBar(ReaderStatusBarPosition::Bottom, original);
+    SETTINGS.saveToFile();
+    return saved.centered && saved.separator == ReaderStatusBarSeparator::MiddleDot;
+  }
   static bool settings(RenderLock& lock, const Capture& capture) {
     SETTINGS.legacyXtcTopUsesBottom = 1;
     const auto top = SETTINGS.topReaderStatusBar.slots;
@@ -380,17 +1827,11 @@ struct StatusBarFeatureSmokeTest {
         for (int repeat = 0; repeat < 4; ++repeat) {
           const auto position = bar ? ReaderStatusBarPosition::Bottom : ReaderStatusBarPosition::Top;
           const bool before = SETTINGS.readerStatusBar(position).hidden;
-          if (!open(editor)) return false;
-          editor.render(std::move(lock));
-          if (repeat == 0)
-            capture("hide-picker-lang-" + std::to_string(static_cast<int>(language)) + "-o-" +
-                    std::to_string(orientation) + "-bar-" + std::to_string(bar));
-          if (!choose(editor, mappedInputManager.hasTouchHardware() ? !before : 1, lock)) return false;
+          if (!flip(editor)) return false;
           if (SETTINGS.readerStatusBar(position).hidden == before || SETTINGS.topReaderStatusBar.slots != top ||
               SETTINGS.bottomReaderStatusBar.slots != bottom || SETTINGS.legacyXtcTopUsesBottom != 1)
             return false;
           editor.render(std::move(lock));
-          editor.render(std::move(lock));  // Closing a popup first restores its saved framebuffer.
           if (!editor.simulatorSelectedRowVisible) return false;
           if (repeat == 0)
             capture("hide-row-lang-" + std::to_string(static_cast<int>(language)) + "-o-" +
@@ -461,6 +1902,60 @@ struct StatusBarFeatureSmokeTest {
     }
     SETTINGS.displayStatusBar.batteryStyle = displayBattery;
     SETTINGS.bottomReaderStatusBar.batteryStyle = readerBottomBattery;
+    return true;
+  }
+  static bool tapRouting() {
+#if CROSSINK_APP_CAP_TOUCH
+    if (!mappedInputManager.hasTouchHardware()) return true;
+    SETTINGS.disableReaderTouchscreen = 0;
+    SETTINGS.disablePageTurnGestures = 0;
+    SETTINGS.pageTurnGesture = CrossPointSettings::TAP_ONLY;
+    SETTINGS.previousPageGesture = CrossPointSettings::TAP_ONLY;
+    SETTINGS.topReaderStatusBar.hidden = false;
+    SETTINGS.bottomReaderStatusBar.hidden = false;
+    SETTINGS.topReaderStatusBar.slots.fill(ReaderStatusBarItem::Battery);
+    SETTINGS.bottomReaderStatusBar.slots.fill(ReaderStatusBarItem::Battery);
+    mappedInputManager.setReaderMode(true);
+    for (int orientation = 0; orientation < 4; ++orientation) {
+      renderer.setOrientation(static_cast<GfxRenderer::Orientation>(orientation));
+      // A known page count isolates input routing from TXT pagination and SD caches.
+      TxtReaderActivity reader(renderer, mappedInputManager,
+                               std::make_unique<Txt>("/books/tap-routing.txt", "/.crosspoint"), 1);
+      reader.totalPages = 20;
+      int top, right, bottom, left;
+      renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
+      const int topY = UITheme::getTopStatusBarY(renderer);
+      const int bottomY = renderer.getScreenHeight() - bottom - 1;
+      // Include near misses beyond the old 32 px targets, both bezel margins,
+      // and the first page-turn pixel just outside each expanded target.
+      const int topEnd = topY + std::max(64, UITheme::getReaderStatusBarHeight(ReaderStatusBarPosition::Top, renderer));
+      const int bottomStart = renderer.getScreenHeight() - bottom - std::max(64, UITheme::getStatusBarHeight(renderer));
+      for (const bool hideOnTap : {false, true}) {
+        SETTINGS.tapToHideStatusBar = hideOnTap;
+        for (const int y : {0, topY, topY + 48, topEnd - 1, topEnd, renderer.getScreenHeight() / 2, bottomStart - 1,
+                            bottomStart, bottomY - 48, bottomY, renderer.getScreenHeight() - 1}) {
+          const bool toggleBars = hideOnTap && (y < topEnd || y >= bottomStart);
+          for (const bool previous : {false, true}) {
+            reader.currentPage = 5;
+            reader.statusBarVisible = true;
+            const int x = renderer.getScreenWidth() * (previous ? 1 : 5) / 6;
+            // Tapping again must also restore bars hidden by the first tap.
+            for (int tap = 0; tap < 2; ++tap) {
+              mappedInputManager.simulatorInjectTouchDown(x, y);
+              mappedInputManager.simulatorInjectTouchRelease(x, y);
+              reader.loop();
+              mappedInputManager.simulatorClearInputFrame();
+              const int expectedPage = toggleBars ? 5 : 5 + (tap + 1) * (previous ? -1 : 1);
+              if (reader.currentPage != expectedPage || reader.statusBarVisible != (!toggleBars || tap == 1))
+                return false;
+            }
+          }
+        }
+      }
+    }
+    mappedInputManager.setReaderMode(false);
+    LOG_INF("SMOKE", "Reader status-bar tap setting and page routing passed in all orientations");
+#endif
     return true;
   }
   static bool txt(RenderLock& lock, const Capture& capture) {
@@ -603,7 +2098,772 @@ struct StatusBarFeatureSmokeTest {
   }
 };
 
+struct DictionaryPagingSmokeTest {
+  static bool run(RenderLock& lock, const StatusBarFeatureSmokeTest::Capture& capture) {
+    using B = MappedInputManager::Button;
+    using C = CrossPointSettings;
+    std::string definition;
+    for (int i = 0; i < 60; ++i) definition += "Dictionary power button paging keeps this definition readable.\n";
+    if (!Storage.writeFile("/.crosspoint/paging-dictionary.dict", definition.c_str()) ||
+        !Storage.writeFile("/.crosspoint/paging-dictionary.ifo",
+                           "StarDict's dict ifo file\nbookname=Paging\nsametypesequence=m\n"))
+      return false;
+    DictLocation location;
+    location.folderPath = "/.crosspoint/paging-dictionary";
+    location.size = static_cast<uint32_t>(definition.size());
+    location.found = true;
+    const bool compressed = getenv("CROSSINK_SIMULATOR_SMOKE_DICTZIP") != nullptr;
+    if (compressed) {
+      location.folderPath = "/.dictionaries/Dictzip/dict";
+      DictionaryRegistry registry;
+      if (!registry.discover() || registry.indexOf(location.folderPath) < 0) return false;
+    }
+    SETTINGS.sideButtonUpShort = C::PREVIOUS_PAGE;
+    SETTINGS.sideButtonDownShort = C::QUICK_LOCK;
+    mappedInputManager.setReaderMode(false);
+    bool valid = true;
+    for (const bool modal : {false, true}) {
+      auto dictionary =
+          std::make_unique<DictionaryDefinitionActivity>(renderer, mappedInputManager, "Paging", location, true);
+      if (modal) {
+        dictionary->backgroundContext_ = &valid;
+        dictionary->backgroundRender_ = [](void*, const bool fastOnly) {
+          if (!fastOnly) renderer.clearScreen();
+          return !fastOnly;
+        };
+      }
+      dictionary->wrapText();
+      if (dictionary->definitionReadFailed_ || dictionary->totalPages < 3) return false;
+      const std::string sourcePath = dictionary->definitionSource_.path();
+      if (compressed && (sourcePath == location.folderPath + ".dict" || !Storage.exists(sourcePath.c_str())))
+        return false;
+      const auto checkPage = [&](const int expected) {
+        if (dictionary->currentPage == expected && !dictionary->isWordSelectMode) return true;
+        LOG_ERR("SMOKE", "Dictionary page expected=%d actual=%d word-select=%d", expected, dictionary->currentPage,
+                dictionary->isWordSelectMode);
+        return false;
+      };
+      const auto releasePower = [&] {
+        mappedInputManager.simulatorInjectRelease(B::Power);
+        // Model the non-reader Power-to-Confirm fallback as well as the page edge.
+        mappedInputManager.injectRelease(B::Confirm);
+        dictionary->loop();
+        mappedInputManager.clearInjectedReleases();
+        mappedInputManager.simulatorClearInputFrame();
+      };
+      SETTINGS.shortPwrBtn = C::PAGE_TURN;
+      SETTINGS.longPwrBtn = C::SLEEP;
+      dictionary->render(std::move(lock));
+      capture(modal ? "dictionary-modal-page-1" : "dictionary-page-1");
+      releasePower();
+      if (!checkPage(1)) return false;
+      dictionary->render(std::move(lock));
+      capture(modal ? "dictionary-modal-page-2" : "dictionary-page-2");
+      releasePower();
+      if (!checkPage(2)) return false;
+      SETTINGS.shortPwrBtn = C::PREVIOUS_PAGE;
+      releasePower();
+      if (!checkPage(1)) return false;
+      releasePower();
+      if (!checkPage(0)) return false;
+      releasePower();
+      if (!checkPage(0)) return false;
+      SETTINGS.shortPwrBtn = C::PAGE_TURN;
+      dictionary->currentPage = dictionary->totalPages - 1;
+      dictionary->loadPage(dictionary->currentPage);
+      releasePower();
+      if (!checkPage(dictionary->totalPages - 1)) return false;
+      // A long release must use the long assignment, not the short one.
+      SETTINGS.longPwrBtn = C::PREVIOUS_PAGE;
+      mappedInputManager.simulatorInjectPress(B::Power);
+      delay(SETTINGS.getPowerButtonLongPressDuration() + 1);
+      dictionary->loop();
+      if (!checkPage(dictionary->totalPages - 1)) return false;
+      releasePower();
+      if (!checkPage(dictionary->totalPages - 2)) return false;
+      // Existing side navigation and word-selection Confirm remain available.
+      mappedInputManager.simulatorInjectRelease(B::PageBack);
+      dictionary->loop();
+      mappedInputManager.simulatorClearInputFrame();
+      if (!checkPage(dictionary->totalPages - 3)) return false;
+      mappedInputManager.simulatorInjectRelease(B::Confirm);
+      dictionary->loop();
+      mappedInputManager.simulatorClearInputFrame();
+      valid &= dictionary->isWordSelectMode;
+      if (compressed) {
+        valid &= dictionary->definitionSource_.path() == sourcePath;
+        dictionary.reset();
+        valid &= !Storage.exists(sourcePath.c_str());
+      }
+    }
+    return valid;
+  }
+};
+
 struct ScreenCalibrationSmokeTest {
+  static bool coverFixture(const std::string& path, const int width, const int height,
+                           const bool pixelPattern = false) {
+    const int stride = ((width + 31) / 32) * 4;
+    BmpHeader header{};
+    header.fileHeader.bfType = 0x4d42;
+    header.fileHeader.bfSize = sizeof(header) + stride * height;
+    header.fileHeader.bfOffBits = sizeof(header);
+    header.infoHeader.biSize = 40;
+    header.infoHeader.biWidth = width;
+    header.infoHeader.biHeight = height;
+    header.infoHeader.biPlanes = 1;
+    header.infoHeader.biBitCount = 1;
+    header.infoHeader.biSizeImage = stride * height;
+    header.infoHeader.biClrUsed = 2;
+    header.colors[1] = {255, 255, 255, 0};
+    auto file = Storage.open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC);
+    if (!file) return false;
+    bool ok = file.write(reinterpret_cast<const uint8_t*>(&header), sizeof(header)) == sizeof(header);
+    std::vector<uint8_t> row(stride, 0xff);
+    std::fill_n(row.begin(), stride / 2, 0);
+    for (int y = 0; y < height; ++y) {
+      if (pixelPattern) {
+        std::fill(row.begin(), row.end(), 0xff);
+        for (int x = 0; x < width; ++x) {
+          if (((x / 2 + (height - 1 - y) / 2) % 2) == 0) row[x / 8] &= ~(0x80 >> (x % 8));
+        }
+      }
+      ok &= file.write(row.data(), row.size()) == row.size();
+    }
+    file.close();
+    return ok;
+  }
+  static bool themeCoverFixture(const Epub& epub, const int width, const int height, const bool pixelPattern = false) {
+    return coverFixture(epub.getAdaptiveThumbBmpPath(width, height), width, height, pixelPattern);
+  }
+  static bool coverPixels(const Rect& rect) {
+    // Check every interior pixel: scaling an already dithered thumbnail merges
+    // dots and must fail even when the artwork remains inside the safe area.
+    if (rect.width <= 20 || rect.height <= 20) return false;
+    for (int y = 10; y < rect.height - 10; ++y) {
+      for (int x = 10; x < rect.width - 10; ++x) {
+        const bool black = ((x / 2 + y / 2) % 2) == 0;
+        if (renderer.isPixelBlack(rect.x + x, rect.y + y) != black) {
+          LOG_ERR("SMOKE", "Theme thumbnail was rescaled at %d,%d (%dx%d)", x, y, rect.width, rect.height);
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+  static bool legacyIconPixels() {
+    // Three columns stored right to left, with two bytes per nine-pixel column.
+    constexpr uint8_t icon[] = {0x7f, 0x7f, 0xf7, 0xff, 0xfe, 0xff};
+    for (int rotation = 0; rotation < 4; ++rotation) {
+      renderer.setOrientation(static_cast<GfxRenderer::Orientation>(rotation));
+      for (bool black : {true, false}) {
+        renderer.clearScreen(black ? 0xff : 0);
+        if (black) {
+          renderer.drawIcon(icon, 13, 17, 3, 9);
+        } else {
+          renderer.drawIconInverted(icon, 13, 17, 3, 9);
+        }
+        for (int y = -1; y <= 9; ++y) {
+          for (int x = -1; x <= 3; ++x) {
+            const bool marked = (x == 2 && (y == 0 || y == 8)) || (x == 1 && y == 4) || (x == 0 && y == 7);
+            if (renderer.isPixelBlack(13 + x, 17 + y) != (marked == black)) {
+              LOG_ERR("SMOKE", "Legacy icon pixel mismatch: rotation=%d at %d,%d", rotation, x, y);
+              return false;
+            }
+          }
+        }
+      }
+    }
+    return true;
+  }
+  static bool themeArtwork(const StatusBarFeatureSmokeTest::Capture& capture) {
+    const auto originalInsets = renderer.getViewableInsets();
+    const auto originalOrientation = renderer.getOrientation();
+    const auto originalTheme = SETTINGS.uiTheme;
+    const auto originalTracking = SETTINGS.trackReadingStats;
+    bool valid = legacyIconPixels();
+    // A narrow Dashboard also exercises a wrapped reader-type footer.
+    const ScreenInsets cases[] = {ScreenInsets{}, ScreenInsets{{{32, 32, 32, 32}}}, ScreenInsets{{{32, 0, 32, 32}}},
+                                  ScreenInsets{{{0, 32, 0, 0}}}, ScreenInsets{{{0, 100, 0, 100}}}};
+    RecentBook book;
+    book.path = "/books/calibration.epub";
+    book.title = "A long book title that wraps onto two lines inside the calibrated screen";
+    book.author = "An author with a long name";
+    Epub epub(book.path, "/.crosspoint");
+    Storage.mkdir(epub.getCachePath().c_str());
+    if (!themeCoverFixture(epub, MinimalMetrics::homeCoverImageWidth, MinimalMetrics::homeCoverImageHeight) ||
+        !themeCoverFixture(epub, DashboardMetrics::homeCoverImageWidth, DashboardMetrics::homeCoverImageHeight))
+      return false;
+    BookReadingStats stats{};
+    stats.totalReadingSeconds = 123456789;
+    stats.totalPagesTurned = 12345;
+    stats.sessionCount = 42;
+    GlobalReadingStats global{};
+    global.totalReadingSeconds = 123456789;
+    global.completedBooks = 12345;
+    global.timeOfDaySeconds[static_cast<size_t>(ReadingTimeBucket::Afternoon)] = 3600;
+    MinimalTheme minimal;
+    DashboardTheme dashboard;
+    for (const auto theme : {CrossPointSettings::MINIMAL, CrossPointSettings::DASHBOARD}) {
+      SETTINGS.uiTheme = theme;
+      UITheme::getInstance().reload();
+      for (unsigned index = 0; index < (theme == CrossPointSettings::DASHBOARD ? 5U : 4U); ++index) {
+        renderer.setViewableInsets(cases[index]);
+        for (unsigned rotation = 0; rotation < 4; ++rotation) {
+          if (index == 4 && rotation != 0) continue;
+          renderer.setOrientation(static_cast<GfxRenderer::Orientation>(rotation));
+          const auto check = [&](const char* screen, const bool backgroundBlack, const bool hints) {
+            const auto safe = UITheme::getInstance().getScreenSafeArea(renderer, hints, false);
+            int ink = 0;
+            for (int y = 0; y < renderer.getScreenHeight(); ++y) {
+              for (int x = 0; x < renderer.getScreenWidth(); ++x) {
+                if (renderer.isPixelBlack(x, y) == backgroundBlack) continue;
+                ++ink;
+                if (x < safe.x || y < safe.y || x >= safe.x + safe.width || y >= safe.y + safe.height) {
+                  LOG_ERR("SMOKE", "Theme calibration: %s theme=%d case=%u rotation=%u pixel=%d,%d", screen, theme,
+                          index, rotation, x, y);
+                  return false;
+                }
+              }
+            }
+            return ink > 100;
+          };
+          const auto homeCover = theme == CrossPointSettings::DASHBOARD ? DashboardTheme::getHomeCoverRect(renderer)
+                                                                        : MinimalTheme::getHomeCoverRect(renderer);
+          const auto sleepCover = theme == CrossPointSettings::DASHBOARD ? DashboardTheme::getSleepCoverRect(renderer)
+                                                                         : MinimalTheme::getSleepCoverRect(renderer);
+          const auto statsCover = MinimalTheme::getSleepCoverRect(renderer, true);
+          if (!themeCoverFixture(epub, homeCover.width, homeCover.height, true) ||
+              !themeCoverFixture(epub, sleepCover.width, sleepCover.height, true) ||
+              (theme == CrossPointSettings::MINIMAL &&
+               !themeCoverFixture(epub, statsCover.width, statsCover.height, true)))
+            return false;
+          for (const bool tracking : {false, true}) {
+            SETTINGS.trackReadingStats = tracking;
+            uint64_t missingCoverHash = 0;
+            for (const int coverMode : {0, 1, 2}) {
+              const bool empty = coverMode == 2;
+              book.coverBmpPath = coverMode == 1 ? "/calibration-cover.bmp" : "";
+              renderer.clearScreen();
+              const auto safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+              const auto& metrics = UITheme::getInstance().getMetrics();
+              const int top = metrics.homeTopPadding + UITheme::getHeaderRect(renderer, 0).y - metrics.topPadding;
+              bool rendered = false, stored = false, restored = false;
+              GUI.drawRecentBookCover(
+                  renderer, Rect{safe.x, top, safe.width, metrics.homeCoverTileHeight},
+                  empty ? std::vector<RecentBook>{} : std::vector<RecentBook>{book}, 0, rendered, stored, restored,
+                  [] { return false; }, &stats, 42.0f, &global, "A long chapter title that must stay above the footer");
+              valid &= check(empty ? "empty-home" : "home", false, true);
+              if (coverMode == 1) valid &= coverPixels(homeCover);
+              uint64_t hash = 1469598103934665603ull;
+              for (size_t i = 0; i < renderer.getBufferSize(); ++i)
+                hash = (hash ^ renderer.getFrameBuffer()[i]) * 1099511628211ull;
+              if (coverMode == 0) missingCoverHash = hash;
+              if (coverMode == 1 && hash == missingCoverHash) {
+                LOG_ERR("SMOKE", "Calibrated cover was replaced by its placeholder");
+                valid = false;
+              }
+              if (coverMode == 1 && tracking && rotation == 0 && index == 2)
+                capture("calibrated-home-" + std::to_string(theme));
+              if (coverMode == 1 && tracking && rotation == 0 && index == 4)
+                capture("dashboard-reader-type-wrapped-home");
+            }
+            book.coverBmpPath = "/calibration-cover.bmp";
+            for (const bool inverted : {false, true}) {
+              if (theme == CrossPointSettings::MINIMAL) {
+                minimal.drawSleepScreen(renderer, book, &stats, 42.0f, inverted);
+                valid &= check("minimal-sleep", !inverted, false);
+                valid &= coverPixels(sleepCover);
+                minimal.drawStatsSleepScreen(renderer, book, &stats, &global, 42.0f, inverted);
+                valid &= check("minimal-stats-sleep", !inverted, false);
+                valid &= coverPixels(statsCover);
+              } else {
+                dashboard.drawSleepScreen(renderer, book, &stats, &global, 42.0f, "Chapter title", inverted);
+                valid &= check("dashboard-sleep", !inverted, false);
+                valid &= coverPixels(sleepCover);
+              }
+              if (tracking && rotation == 0 && index == 2)
+                capture("calibrated-sleep-" + std::to_string(theme) + (inverted ? "-inverted" : ""));
+              if (tracking && rotation == 0 && index == 4)
+                capture(std::string("dashboard-reader-type-wrapped-sleep") + (inverted ? "-inverted" : ""));
+              if (tracking && !inverted && index == 2 &&
+                  ((theme == CrossPointSettings::MINIMAL && gpio.deviceIsX3() && rotation == 3) ||
+                   (theme == CrossPointSettings::DASHBOARD && rotation == 2)))
+                capture("calibrated-sleep-rotated-" + std::to_string(theme));
+            }
+          }
+        }
+      }
+      // Home can remain alive while its drawer opens Settings. Restoring its
+      // retained cover after a stats toggle must equal a completely fresh draw.
+      renderer.setOrientation(GfxRenderer::Portrait);
+      renderer.setViewableInsets(cases[2]);
+      const auto safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+      const auto& metrics = UITheme::getInstance().getMetrics();
+      const int top = metrics.homeTopPadding + UITheme::getHeaderRect(renderer, 0).y - metrics.topPadding;
+      const Rect content{safe.x, top, safe.width, metrics.homeCoverTileHeight};
+      const auto cover = theme == CrossPointSettings::DASHBOARD ? DashboardTheme::getHomeCoverRect(renderer)
+                                                                : MinimalTheme::getHomeCoverRect(renderer);
+      if (!themeCoverFixture(epub, cover.width, cover.height, true)) return false;
+      std::vector<uint8_t> coverBuffer(renderer.getBufferSize());
+      bool rendered = false, stored = false, restored = false;
+      SETTINGS.trackReadingStats = false;
+      renderer.clearScreen();
+      GUI.drawRecentBookCover(
+          renderer, content, {book}, 0, rendered, stored, restored,
+          [&] {
+            std::copy_n(renderer.getFrameBuffer(), coverBuffer.size(), coverBuffer.data());
+            return true;
+          },
+          &stats, 42.0f, &global, "Chapter title");
+      SETTINGS.trackReadingStats = true;
+      std::copy(coverBuffer.begin(), coverBuffer.end(), renderer.getFrameBuffer());
+      restored = true;
+      GUI.drawRecentBookCover(
+          renderer, content, {book}, 0, rendered, stored, restored, [] { return false; }, &stats, 42.0f, &global,
+          "Chapter title");
+      const std::vector<uint8_t> cached(renderer.getFrameBuffer(),
+                                        renderer.getFrameBuffer() + renderer.getBufferSize());
+      renderer.clearScreen();
+      rendered = stored = restored = false;
+      GUI.drawRecentBookCover(
+          renderer, content, {book}, 0, rendered, stored, restored, [] { return false; }, &stats, 42.0f, &global,
+          "Chapter title");
+      if (!std::equal(cached.begin(), cached.end(), renderer.getFrameBuffer())) {
+        LOG_ERR("SMOKE", "Stats toggle retained stale Home artwork for theme %d", theme);
+        valid = false;
+      }
+    }
+    SETTINGS.uiTheme = originalTheme;
+    SETTINGS.trackReadingStats = originalTracking;
+    UITheme::getInstance().reload();
+    renderer.setViewableInsets(originalInsets);
+    renderer.setOrientation(originalOrientation);
+    return valid;
+  }
+
+  static bool thumbnailFits(const std::string& path, const Rect& cover) {
+    FsFile file;
+    if (!Storage.openFileForRead("SMOKE", path, file)) return false;
+    Bitmap bitmap(file);
+    const bool valid = bitmap.parseHeaders() == BmpReaderError::Ok && bitmap.is1Bit() &&
+                       bitmap.getWidth() <= cover.width && bitmap.getHeight() <= cover.height &&
+                       (bitmap.getWidth() == cover.width || bitmap.getHeight() == cover.height);
+    file.close();
+    return valid;
+  }
+
+  static bool themeCoverGeneration(const StatusBarFeatureSmokeTest::Capture& capture) {
+    RecentBook book;
+    book.path = std::getenv("CROSSINK_SIMULATOR_SMOKE_BOOK");
+    Epub epub(book.path, "/.crosspoint");
+    if (!epub.load(true, true, Epub::XLocationLoadMode::Skip) || !epub.hasCoverImage()) return false;
+    book.coverBmpPath = epub.getThumbBmpPath();
+    HomeActivity home(renderer, mappedInputManager);
+    home.recentBooks = {book};
+    for (const auto theme : {CrossPointSettings::MINIMAL, CrossPointSettings::DASHBOARD}) {
+      SETTINGS.uiTheme = theme;
+      UITheme::getInstance().reload();
+      const bool dashboard = theme == CrossPointSettings::DASHBOARD;
+      for (const auto orientation : {GfxRenderer::Portrait, GfxRenderer::LandscapeClockwise}) {
+        renderer.setOrientation(orientation);
+        renderer.setViewableInsets(ScreenInsets{{{32, 0, 32, 32}}});
+        const auto cover =
+            dashboard ? DashboardTheme::getHomeCoverRect(renderer) : MinimalTheme::getHomeCoverRect(renderer);
+        const auto path = epub.getAdaptiveThumbBmpPath(cover.width, cover.height);
+        Storage.remove(path.c_str());
+        const auto& metrics = UITheme::getInstance().getMetrics();
+        home.loadRecentCovers(metrics.homeCoverHeight);
+        if (!thumbnailFits(path, cover)) return false;
+        bool rendered = false, stored = false, restored = false;
+        const auto safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+        const int top = metrics.homeTopPadding + UITheme::getHeaderRect(renderer, 0).y - metrics.topPadding;
+        renderer.clearScreen();
+        GUI.drawRecentBookCover(renderer, Rect{safe.x, top, safe.width, metrics.homeCoverTileHeight}, {book}, 0,
+                                rendered, stored, restored, [] { return false; });
+        capture(std::string(dashboard ? "dashboard" : "minimal") + "-generated-" +
+                (orientation == GfxRenderer::Portrait ? "portrait" : "landscape"));
+        // Sleep and Stats Sleep can reserve different amounts of space.
+        if (dashboard) {
+          const auto sleep = DashboardTheme::getSleepCoverRect(renderer);
+          if (!SleepCoverAssets::prepareDashboardCoverForPath(book.path, renderer) ||
+              SleepCoverAssets::cachedDashboardCoverPathFor(book.path, renderer).empty() ||
+              !thumbnailFits(epub.getAdaptiveThumbBmpPath(sleep.width, sleep.height), sleep))
+            return false;
+        } else {
+          for (const bool statsSleep : {false, true}) {
+            const auto sleep = MinimalTheme::getSleepCoverRect(renderer, statsSleep);
+            if (!SleepCoverAssets::prepareMinimalCoverForPath(book.path, renderer, statsSleep) ||
+                SleepCoverAssets::cachedMinimalCoverPathFor(book.path, renderer, statsSleep).empty() ||
+                !thumbnailFits(epub.getAdaptiveThumbBmpPath(sleep.width, sleep.height), sleep))
+              return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  static bool legacyXtcThumbnails() {
+    constexpr uint16_t width = 16, height = 24;
+    constexpr uint32_t bytes = width / 8 * height;
+    xtc::XtcHeader header{};
+    header.magic = xtc::XTC_MAGIC;
+    header.versionMajor = 1;
+    header.pageCount = 1;
+    header.pageTableOffset = sizeof(header);
+    header.dataOffset = sizeof(header) + sizeof(xtc::PageTableEntry);
+    const xtc::PageTableEntry entry{header.dataOffset, static_cast<uint32_t>(sizeof(xtc::XtgPageHeader)) + bytes, width,
+                                    height};
+    const xtc::XtgPageHeader page{xtc::XTG_MAGIC, width, height, 0, 0, bytes, 0};
+    uint8_t pixels[bytes];
+    std::fill_n(pixels, bytes, 0xff);
+    const std::string bookPath = "/books/theme-cover.xtc";
+    auto file = Storage.open(bookPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC);
+    if (!file) return false;
+    bool written = file.write(reinterpret_cast<const uint8_t*>(&header), sizeof(header)) == sizeof(header);
+    written &= file.write(reinterpret_cast<const uint8_t*>(&entry), sizeof(entry)) == sizeof(entry);
+    written &= file.write(reinterpret_cast<const uint8_t*>(&page), sizeof(page)) == sizeof(page);
+    written &= file.write(pixels, bytes) == bytes;
+    file.close();
+    Xtc xtc(bookPath, "/.crosspoint");
+    if (!written || !xtc.load()) return false;
+    RecentBook book;
+    book.path = bookPath;
+    book.title = "Legacy thumbnail";
+    book.coverBmpPath = xtc.getThumbBmpPath();
+    Storage.mkdir(book.coverBmpPath.substr(0, book.coverBmpPath.find_last_of('/')).c_str());
+    renderer.setOrientation(GfxRenderer::LandscapeClockwise);
+    renderer.setViewableInsets(ScreenInsets{{{32, 0, 32, 32}}});
+    for (const auto theme : {CrossPointSettings::MINIMAL, CrossPointSettings::DASHBOARD}) {
+      SETTINGS.uiTheme = theme;
+      UITheme::getInstance().reload();
+      const bool dashboard = theme == CrossPointSettings::DASHBOARD;
+      const auto& metrics = UITheme::getInstance().getMetrics();
+      const auto cover =
+          dashboard ? DashboardTheme::getHomeCoverRect(renderer) : MinimalTheme::getHomeCoverRect(renderer);
+      const auto exact = xtc.getThumbBmpPath(cover.width, cover.height);
+      std::string legacy = xtc.getThumbBmpPath();
+      legacy.replace(legacy.find("[HEIGHT]"), 8, std::to_string(cover.height));
+      Storage.remove(exact.c_str());
+      if (!coverFixture(legacy, cover.width + 32, cover.height, true)) return false;
+      // Without a correctly sized cache, legacy artwork must not replace the
+      // normal placeholder. Compare complete renders with/without a cache path.
+      const auto drawHome = [&](const bool withPath) {
+        RecentBook recent = book;
+        if (!withPath) recent.coverBmpPath.clear();
+        bool rendered = false, stored = false, restored = false;
+        const auto safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+        const int top = metrics.homeTopPadding + UITheme::getHeaderRect(renderer, 0).y - metrics.topPadding;
+        renderer.clearScreen();
+        GUI.drawRecentBookCover(renderer, Rect{safe.x, top, safe.width, metrics.homeCoverTileHeight}, {recent}, 0,
+                                rendered, stored, restored, [] { return false; });
+      };
+      drawHome(false);
+      const std::vector<uint8_t> missing(renderer.getFrameBuffer(),
+                                         renderer.getFrameBuffer() + renderer.getBufferSize());
+      drawHome(true);
+      if (!std::equal(missing.begin(), missing.end(), renderer.getFrameBuffer())) return false;
+      HomeActivity home(renderer, mappedInputManager);
+      home.recentBooks = {book};
+      home.loadRecentCovers(metrics.homeCoverHeight);
+      if (!thumbnailFits(exact, cover)) return false;
+      for (const bool statsSleep : {false, true}) {
+        if (dashboard && statsSleep) continue;
+        const auto sleep = dashboard ? DashboardTheme::getSleepCoverRect(renderer)
+                                     : MinimalTheme::getSleepCoverRect(renderer, statsSleep);
+        const auto sleepExact = xtc.getThumbBmpPath(sleep.width, sleep.height);
+        legacy = xtc.getThumbBmpPath();
+        legacy.replace(legacy.find("[HEIGHT]"), 8, std::to_string(sleep.height));
+        Storage.remove(sleepExact.c_str());
+        if (!coverFixture(legacy, sleep.width + 32, sleep.height, true)) return false;
+        const auto cached = dashboard ? SleepCoverAssets::cachedDashboardCoverPathFor(bookPath, renderer)
+                                      : SleepCoverAssets::cachedMinimalCoverPathFor(bookPath, renderer, statsSleep);
+        if (!cached.empty()) return false;
+        const bool prepared = dashboard ? SleepCoverAssets::prepareDashboardCoverForPath(bookPath, renderer)
+                                        : SleepCoverAssets::prepareMinimalCoverForPath(bookPath, renderer, statsSleep);
+        if (!prepared || !thumbnailFits(sleepExact, sleep)) return false;
+      }
+    }
+    LOG_INF("SMOKE", "Minimal/Dashboard XTC legacy cache regeneration passed");
+    return true;
+  }
+
+  static bool dictionaryHints(RenderLock& lock, const StatusBarFeatureSmokeTest::Capture& capture) {
+    const auto orientation = renderer.getOrientation();
+    const auto insets = renderer.getViewableInsets();
+    const auto theme = SETTINGS.uiTheme;
+    bool valid = true;
+    renderer.setViewableInsets(ScreenInsets{});
+    for (const auto variant : {CrossPointSettings::CLASSIC, CrossPointSettings::LYRA, CrossPointSettings::MINIMAL}) {
+      SETTINGS.uiTheme = variant;
+      UITheme::getInstance().reload();
+      for (unsigned rotation = 0; rotation < 4; ++rotation) {
+        renderer.setOrientation(GfxRenderer::Portrait);
+        const int x = variant == CrossPointSettings::CLASSIC ? (renderer.getScreenWidth() >= 528 ? 43 : 30)
+                                                             : (renderer.getScreenWidth() >= 528 ? 70 : 63);
+        const int y = renderer.getScreenHeight() - UITheme::getButtonHintsBottomInset(renderer) - 30;
+        renderer.clearScreen();
+        renderer.fillRect(x, y, 2, 2);
+        renderer.setOrientation(static_cast<GfxRenderer::Orientation>(rotation));
+        GUI.drawButtonHints(renderer, "", nullptr, nullptr, nullptr);
+        valid &= renderer.getOrientation() == static_cast<GfxRenderer::Orientation>(rotation);
+        renderer.setOrientation(GfxRenderer::Portrait);
+        valid &= renderer.isPixelBlack(x, y);  // Above the inactive marker, inside the old full-size clear.
+      }
+
+      // Exercise both entry paths with a real selectable word and ink between the hints.
+      for (const bool prepared : {false, true}) {
+        auto page = std::make_unique<Page>();
+        auto block = std::make_shared<TextBlock>(
+            std::vector<std::string>{"Reader", "text"}, std::vector<int16_t>{0, 120},
+            std::vector<EpdFontFamily::Style>{EpdFontFamily::REGULAR, EpdFontFamily::REGULAR}, std::vector<uint8_t>{},
+            std::vector<uint16_t>{}, std::vector<uint16_t>{}, std::vector<uint8_t>{}, std::vector<bool>{false, true});
+        for (int y = 40; y < renderer.getScreenHeight() - 20; y += 36)
+          page->elements.push_back(std::make_unique<PageLine>(block, 20, y));
+        const int sentinelY = renderer.getScreenHeight() - 30;
+        page->elements.push_back(std::make_unique<PageHorizontalRule>(20, 1, 0, sentinelY));
+        auto selection = std::make_unique<DictionaryWordSelectActivity>(renderer, mappedInputManager, std::move(page),
+                                                                        0, 0, "", "", false, prepared);
+        if (!selection->buildWorkingSet(false) || selection->navigator.isEmpty()) return false;
+        if (prepared) selection->renderDefinitionBackground();
+        selection->render(std::move(lock));
+        valid &= renderer.isPixelBlack(5, sentinelY);
+        capture("dictionary-selection-theme-" + std::to_string(variant) + (prepared ? "-prepared" : "-full"));
+        selection->onExit();
+      }
+
+      // Returning from selection must restore old full-size labels from the book,
+      // rather than letting an inactive marker erase an oversized white rectangle.
+      const char* path = "/.crosspoint/hints-dictionary";
+      constexpr char definitionText[] = "Reader text remains visible around the hints.";
+      if (!Storage.writeFile("/.crosspoint/hints-dictionary.dict", definitionText) ||
+          !Storage.writeFile("/.crosspoint/hints-dictionary.ifo",
+                             "StarDict's dict ifo file\nbookname=Hints\nsametypesequence=m\n"))
+        return false;
+      DictLocation location;
+      location.folderPath = path;
+      location.size = sizeof(definitionText) - 1;
+      location.found = true;
+      int redraws = 0;
+      const auto background = [](void* context, const bool fastOnly) {
+        if (fastOnly) return false;
+        ++*static_cast<int*>(context);
+        renderer.clearScreen();
+        for (int y = 0; y < renderer.getScreenHeight(); y += 32)
+          renderer.drawText(UI_10_FONT_ID, 4, y, "Reader text visible around dictionary hints");
+        return true;
+      };
+      auto definition = std::make_unique<DictionaryDefinitionActivity>(
+          renderer, mappedInputManager, "Reader", location, false, "", false, "", LookupHistory::Status::NotFound,
+          &redraws, background);
+      definition->onEnter();
+      definition->render(std::move(lock));
+      const std::vector<uint8_t> initial(renderer.getFrameBuffer(),
+                                         renderer.getFrameBuffer() + renderer.getBufferSize());
+      if (!definition->enterWordSelectMode()) return false;
+      definition->render(std::move(lock));
+      definition->isWordSelectMode = false;
+      definition->render(std::move(lock));
+      valid &= redraws == 2 && std::equal(initial.begin(), initial.end(), renderer.getFrameBuffer());
+      capture("dictionary-inactive-hints-theme-" + std::to_string(variant));
+      definition->onExit();
+    }
+    SETTINGS.uiTheme = theme;
+    UITheme::getInstance().reload();
+    renderer.setViewableInsets(insets);
+    renderer.setOrientation(orientation);
+    return valid;
+  }
+  // Check actual ink, not just layout metadata, across the default/custom boundary.
+  static bool safeAreaContract(RenderLock& lock, const StatusBarFeatureSmokeTest::Capture& capture) {
+    const auto original = renderer.getViewableInsets();
+    const auto orientation = renderer.getOrientation();
+    const auto theme = SETTINGS.uiTheme;
+    const ScreenInsets cases[] = {ScreenInsets{}, ScreenInsets{{{9, 3, 3, 3}}}, ScreenInsets{{{32, 32, 32, 32}}},
+                                  ScreenInsets{{{21, 7, 32, 13}}}, ScreenInsets{{{16, 8, 16, 8}}}};
+    std::string definition;
+    for (int i = 0; i < 60; ++i) {
+      definition +=
+          "Calibration keeps long dictionary definitions readable inside the visible screen, "
+          "including the final line on each page.\n";
+    }
+    const char* dictionaryPath = "/.crosspoint/calibration-dictionary";
+    if (!Storage.writeFile("/.crosspoint/calibration-dictionary.dict", definition.c_str()) ||
+        !Storage.writeFile("/.crosspoint/calibration-dictionary.ifo",
+                           "StarDict's dict ifo file\nbookname=Calibration\nsametypesequence=m\n"))
+      return false;
+    DictLocation dictionaryLocation;
+    dictionaryLocation.folderPath = dictionaryPath;
+    dictionaryLocation.size = static_cast<uint32_t>(definition.size());
+    dictionaryLocation.found = true;
+    std::vector<FootnoteEntry> entries(40);
+    for (auto& entry : entries) std::strcpy(entry.number, "Calibration boundary row");
+    bool valid = true;
+    for (int variant = 0; variant < CrossPointSettings::UI_THEME_COUNT; ++variant) {
+      SETTINGS.uiTheme = variant;
+      UITheme::getInstance().reload();
+      for (unsigned index = 0; index < std::size(cases); ++index) {
+        renderer.setViewableInsets(cases[index]);
+        for (unsigned rotation = 0; rotation < 4; ++rotation) {
+          renderer.setOrientation(static_cast<GfxRenderer::Orientation>(rotation));
+          const auto edges = cases[index].rotated(rotation).edges;
+          const auto safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+          valid &= safe.x >= edges[3] && safe.y >= edges[0] &&
+                   safe.x + safe.width <= renderer.getScreenWidth() - edges[1] &&
+                   safe.y + safe.height <= renderer.getScreenHeight() - edges[2];
+          const auto& metrics = UITheme::getInstance().getMetrics();
+          const auto headerBand =
+              UITheme::getHeaderRect(renderer, std::max(metrics.headerHeight, CompactHeader::height(metrics)));
+          const auto solidRow = [&](int y, int left, int right) {
+            for (int x = left; x < right; ++x) {
+              if (!renderer.isPixelBlack(x, y)) return false;
+            }
+            return true;
+          };
+          const auto checkInkInHeader = [&](const char* screen, const Rect& screenHeaderBand, bool frontHints) {
+            // Landscape button hints paint over the separator at one end. Its
+            // entire uncovered span must still be solid to qualify as header bleed.
+            const int reserve =
+                frontHints && !mappedInputManager.hasTouchHardware() ? UITheme::getButtonHintsReserve(renderer) : 0;
+            const int left = rotation == GfxRenderer::LandscapeClockwise ? reserve : 0;
+            const int right =
+                renderer.getScreenWidth() - (rotation == GfxRenderer::LandscapeCounterClockwise ? reserve : 0);
+            for (int y = 0; y < renderer.getScreenHeight(); ++y) {
+              // Only solid header separators may cross the horizontal safe
+              // margins. Text, controls and the remaining UI stay inset.
+              if (y >= screenHeaderBand.y && y < screenHeaderBand.y + screenHeaderBand.height &&
+                  solidRow(y, left, right))
+                continue;
+              for (int x = 0; x < renderer.getScreenWidth(); ++x) {
+                if (renderer.isPixelBlack(x, y) &&
+                    (x < edges[3] || y < edges[0] || x >= renderer.getScreenWidth() - edges[1] ||
+                     y >= renderer.getScreenHeight() - edges[2])) {
+                  LOG_ERR("SMOKE", "Unsafe ink screen=%s theme=%d case=%u rotation=%u pixel=%d,%d", screen, variant,
+                          index, rotation, x, y);
+                  return false;
+                }
+              }
+            }
+            return true;
+          };
+          const auto checkInk = [&](const char* screen) { return checkInkInHeader(screen, headerBand, false); };
+          renderer.clearScreen();
+          const auto titleHeader = UITheme::getHeaderRect(renderer, metrics.headerHeight);
+          GUI.drawHeader(renderer, titleHeader, "Calibration header", nullptr, false, false);
+          bool separatorSpansScreen = false;
+          for (int y = titleHeader.y + titleHeader.height - 4; y < titleHeader.y + titleHeader.height; ++y) {
+            separatorSpansScreen |= solidRow(y, 0, renderer.getScreenWidth());
+          }
+          const bool hasSeparator = metrics.headerUnderlineSize > 0 || variant == CrossPointSettings::MINIMAL ||
+                                    variant == CrossPointSettings::DASHBOARD;
+          valid &= (!hasSeparator || separatorSpansScreen) && checkInk("Header content");
+          if (index == std::size(cases) - 1) {
+            capture("header-a4-theme-" + std::to_string(variant) + "-rotation-" + std::to_string(rotation));
+          }
+          auto list = std::make_unique<EpubReaderFootnotesActivity>(renderer, mappedInputManager, entries);
+          list->onEnter();
+          list->render(std::move(lock));
+          valid &= checkInkInHeader("Footnotes", TouchHeaderBackButton::headerRect(renderer, mappedInputManager, safe),
+                                    true);
+          const auto deviceSafe = list->app.device().safeRect();
+          valid &= deviceSafe.x == edges[3] && deviceSafe.y == edges[0];
+          list->onExit();
+          renderer.clearScreen();
+          const char* options[] = {"One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight"};
+          GUI.drawOptionPopup(
+              renderer, "Calibration options",
+              OptionLabels(options, 8,
+                           [](const void* context, size_t i) { return static_cast<const char* const*>(context)[i]; }),
+              7, true);
+          valid &= checkInk("Options");
+          renderer.clearScreen();
+          const auto header = TouchHeaderBackButton::headerRect(renderer, mappedInputManager, safe);
+          const int menuTop = header.y + header.height;
+          GUI.drawButtonMenu(
+              renderer, Rect{safe.x, menuTop, safe.width, std::max(0, safe.y + safe.height - menuTop)}, 8, 7,
+              [](int) { return "Menu action"; }, nullptr);
+          valid &= checkInk("Home menu");
+          bool labelsValid = true;
+          GUI.drawButtonMenu(
+              renderer, Rect{safe.x, menuTop, safe.width, GUI.getMenuRowHeight(renderer) + 4}, 8, -3,
+              [&](int i) {
+                labelsValid &= i >= 0 && i < 8;
+                return "Menu action";
+              },
+              nullptr);
+          valid &= labelsValid;
+          // Exercise direct activity renderers that bypass the SDK's normal list layout.
+          if ((variant == CrossPointSettings::CLASSIC || variant == CrossPointSettings::ROUNDEDRAFF) && index >= 2) {
+            auto ota = std::make_unique<OtaUpdateActivity>(renderer, mappedInputManager);
+            ota->state = OtaUpdateActivity::WAITING_CONFIRMATION;
+            ota->render(std::move(lock));
+            valid &= checkInk("OTA confirmation");
+            ota->state = OtaUpdateActivity::FINISHED;
+            ota->render(std::move(lock));
+            valid &= checkInk("OTA finished");
+            auto download = std::make_unique<FontDownloadActivity>(renderer, mappedInputManager);
+            download->state_ = FontDownloadActivity::DOWNLOADING;
+            download->activeDownloadFamilyName_ = "Long font family name for download feedback";
+            download->render(std::move(lock));
+            valid &= checkInk("Font download");
+            auto qr = std::make_unique<QrDisplayActivity>(renderer, mappedInputManager, std::string(100, 'A'));
+            qr->render(std::move(lock));
+            valid &= checkInk("QR display");
+            auto settings = std::make_unique<SettingsActivity>(renderer, mappedInputManager, false, true);
+            settings->onEnter();
+            settings->selectedCategoryIndex = 3;
+            settings->setCurrentSettingsForCategory();
+            settings->render(std::move(lock));
+            valid &= checkInk("Settings System footer");
+            settings->onExit();
+            for (const bool modal : {false, true}) {
+              auto dictionary = std::make_unique<DictionaryDefinitionActivity>(renderer, mappedInputManager,
+                                                                               "Calibration", dictionaryLocation);
+              if (modal) {
+                dictionary->backgroundContext_ = &valid;
+                dictionary->backgroundRender_ = [](void*, const bool fastOnly) {
+                  if (!fastOnly) renderer.clearScreen();
+                  return !fastOnly;
+                };
+              }
+              dictionary->wrapText();
+              valid &=
+                  !dictionary->definitionReadFailed_ && !dictionary->layoutLines.empty() && dictionary->totalPages > 1;
+              dictionary->render(std::move(lock));
+              valid &= checkInk(modal ? "Dictionary modal" : "Dictionary fullscreen");
+              valid &= dictionary->leftPadding >= safe.x &&
+                       renderer.getScreenWidth() - dictionary->rightPadding <= safe.x + safe.width;
+              dictionary->currentPage = dictionary->totalPages - 1;
+              dictionary->loadPage(dictionary->currentPage);
+              dictionary->render(std::move(lock));
+              valid &= !dictionary->layoutLines.empty() &&
+                       checkInk(modal ? "Dictionary modal last page" : "Dictionary fullscreen last page");
+            }
+            renderer.clearScreen();
+            auto panel = std::make_unique<FrontlightPanelActivity>(renderer, mappedInputManager);
+            panel->onEnter();
+            panel->render(std::move(lock));
+            valid &= checkInk("Frontlight panel");
+            const auto handle = panel->simulatorHandleRect();
+            valid &= handle.x >= safe.x && handle.right() <= safe.x + safe.width && handle.y >= safe.y &&
+                     handle.bottom() <= safe.y + safe.height &&
+                     panel->simulatorContentBottom <= panel->simulatorActionBarTop;
+            panel->onExit();
+          }
+          if (rotation == 0) {
+            capture("calibration-bounds-theme-" + std::to_string(variant) + "-case-" + std::to_string(index));
+          }
+        }
+      }
+    }
+    renderer.setViewableInsets(original);
+    renderer.setOrientation(orientation);
+    SETTINGS.uiTheme = theme;
+    UITheme::getInstance().reload();
+    LOG_INF("SMOKE", "Calibration default/legacy/maximum/asymmetric/A4 UI matrix: %s", valid ? "passed" : "failed");
+    return valid;
+  }
   static bool geometry(RenderLock& lock, const StatusBarFeatureSmokeTest::Capture& capture) {
     const auto original = renderer.getViewableInsets();
     const auto orientation = renderer.getOrientation();
@@ -692,7 +2952,7 @@ struct ScreenCalibrationSmokeTest {
           renderer.setViewableInsets(ScreenInsets{});
           list->render(std::move(lock));
           const auto restored = list->app.device().safeRect();
-          valid &= restored.x == 3 && restored.y == 9;
+          valid &= restored.x == ScreenInsets{}.edges[3] && restored.y == ScreenInsets{}.edges[0];
           capture("calibration-suspended-menu-reset-theme-" + std::to_string(static_cast<int>(variant)));
           renderer.setViewableInsets(ScreenInsets{{{32, 32, 32, 32}}});
         }
@@ -708,12 +2968,176 @@ struct ScreenCalibrationSmokeTest {
     return valid;
   }
   // Every screen must draw the clock/battery bar on the reader's calibrated row, whichever header rect it passes.
+  static bool calibrationEditor(RenderLock& lock, const StatusBarFeatureSmokeTest::Capture& capture) {
+    const auto saved = renderer.getViewableInsets();
+    auto editor = makeUniqueNoThrow<ScreenCalibrationActivity>(renderer, mappedInputManager);
+    if (!editor) return false;
+    editor->onEnter();
+    bool valid = true;
+    const auto device = editor->uiTarget.deviceContext();
+    for (int height : {768, 800, 960}) {
+      auto sized = device;
+      sized.height = height;
+      sized.safeArea = freeink::ui::Insets{48, 48, 48, 48};
+      editor->app.setDevice(sized);
+      editor->selected = 4;
+      editor->draft = ScreenInsets{{{16, 8, 16, 8}}};
+      editor->render(std::move(lock));
+      std::array<freeink::ui::Rect, 21> hits{};
+      std::array<bool, 21> seen{};
+      for (int y = 0; y < height; y += 2)
+        for (int x = 0; x < renderer.getScreenWidth(); x += 2) {
+          freeink::ui::Interaction hit;
+          if (!editor->simulatorHit(x, y, hit)) continue;
+          if (hit.value < 0 || hit.value >= 21) {
+            valid = false;
+            continue;
+          }
+          seen[hit.value] = true;
+          hits[hit.value] = hit.rect;
+        }
+      for (int i = 0; i < 21; ++i) {
+        valid &= seen[i] && hits[i].y >= 48 && hits[i].bottom() <= height - 48;
+        if (mappedInputManager.hasTouch()) valid &= hits[i].height >= 48;
+      }
+      for (int row = 0; row < 5; ++row) {
+        valid &= hits[9 + row].bottom() + 10 <= hits[10 + row].y;
+        freeink::ui::Interaction hit;
+        valid &= !editor->simulatorHit(hits[9 + row].x + 4, hits[9 + row].bottom() + 4, hit);
+      }
+      valid &= renderer.getViewableInsets() == saved;
+    }
+    auto restored = device;
+    restored.safeArea = freeink::ui::Insets{48, 48, 48, 48};
+    editor->app.setDevice(restored);
+    for (int selected : {0, 4, 5}) {
+      editor->selected = selected;
+      editor->editing = true;
+      editor->draft.cornerInsets = {{64, 64}};
+      editor->render(std::move(lock));
+      valid &= renderer.getViewableInsets() == saved;
+      capture("calibration-redesign-row-" + std::to_string(selected));
+    }
+    editor->onExit();
+    LOG_INF("SMOKE", "Calibration responsive controls, row gaps and draft preview isolation: %s",
+            valid ? "passed" : "failed");
+    return valid;
+  }
+  static bool coverGridCorners(const StatusBarFeatureSmokeTest::Capture& capture) {
+    const auto original = renderer.getViewableInsets();
+    const auto orientation = renderer.getOrientation();
+    const auto originalTheme = SETTINGS.uiTheme;
+    SETTINGS.uiTheme = CrossPointSettings::COVER_GRID;
+    UITheme::getInstance().reload();
+    bool valid = true;
+    for (const bool empty : {false, true}) {
+      std::vector<RecentBook> books(empty ? 0 : CoverGridHomeUi::MAX_BOOKS);
+      for (auto& book : books) {
+        book.title = "Corner calibration";
+        book.author = "Book rows keep their width";
+      }
+      auto ui = makeUniqueNoThrow<CoverGridHomeUi>(renderer);
+      if (!ui) return false;
+      ui->begin(books, true, !empty, 35);
+      for (unsigned rotation = 0; rotation < 4; ++rotation) {
+        renderer.setOrientation(static_cast<GfxRenderer::Orientation>(rotation));
+        std::array<freeink::ui::Rect, CoverGridHomeUi::MAX_BOOKS + 5> baseline{};
+        for (const auto& corners : {std::array<uint8_t, 2>{{0, 0}}, std::array<uint8_t, 2>{{96, 0}},
+                                    std::array<uint8_t, 2>{{0, 96}}, std::array<uint8_t, 2>{{96, 96}}}) {
+          ScreenInsets insets{{{16, 8, 16, 8}}};
+          insets.cornerInsets = corners;
+          renderer.setViewableInsets(insets);
+          renderer.clearScreen();
+          ui->render();
+          std::array<bool, CoverGridHomeUi::MAX_BOOKS + 5> seen{};
+          const bool initial = corners[0] == 0 && corners[1] == 0;
+          const auto rotated = insets.corners(rotation);
+          for (int y = 0; y < renderer.getScreenHeight(); y += 4) {
+            for (int x = 0; x < renderer.getScreenWidth(); x += 4) {
+              freeink::ui::Interaction hit;
+              if (!ui->app.hitPublished(x, y, 1, hit)) continue;
+              if (hit.value < 0 || hit.value >= static_cast<int>(books.size() + 5)) {
+                valid = false;
+                continue;
+              }
+              if (seen[hit.value]) continue;
+              seen[hit.value] = true;
+              if (initial) baseline[hit.value] = hit.rect;
+              const auto& before = baseline[hit.value];
+              if (hit.value < static_cast<int>(books.size())) {
+                valid &= hit.rect.x == before.x && hit.rect.y == before.y && hit.rect.width == before.width &&
+                         hit.rect.height == before.height;
+              } else {
+                valid &= hit.rect.x >= rotated[3] && hit.rect.right() <= renderer.getScreenWidth() - rotated[2];
+                valid &= hit.rect.y == before.y && hit.rect.height == before.height;
+              }
+            }
+          }
+          for (size_t i = 0; i < books.size() + 5; ++i) valid &= seen[i];
+          capture(std::string("cover-grid-corners-") + (empty ? "empty-" : "books-") + std::to_string(rotation) + "-" +
+                  std::to_string(corners[0]) + "-" + std::to_string(corners[1]));
+        }
+      }
+    }
+    renderer.setViewableInsets(original);
+    renderer.setOrientation(orientation);
+    SETTINGS.uiTheme = originalTheme;
+    UITheme::getInstance().reload();
+    LOG_INF("SMOKE", "Cover Grid corner clearance preserves book bounds and protects tab targets: %s",
+            valid ? "passed" : "failed");
+    return valid;
+  }
+  static bool cornerClearance(const StatusBarFeatureSmokeTest::Capture& capture) {
+    const auto original = renderer.getViewableInsets();
+    const auto orientation = renderer.getOrientation();
+    bool valid = true;
+    ReaderStatusBarConfig config;
+    config.slots[ReaderStatusBarConfig::LEFT_FIRST] = ReaderStatusBarItem::Clock;
+    config.slots[ReaderStatusBarConfig::RIGHT_FIRST] = ReaderStatusBarItem::Battery;
+    ReaderStatusBarContent content;
+    content.previewClock = "12:34";
+    content.batteryPercentage = 75;
+    ScreenInsets insets{{{16, 8, 16, 8}}};
+    for (unsigned rotation = 0; rotation < 4; ++rotation) {
+      renderer.setOrientation(static_cast<GfxRenderer::Orientation>(rotation));
+      for (const auto position : {ReaderStatusBarPosition::Top, ReaderStatusBarPosition::Bottom}) {
+        std::array<int, 4> before{};
+        for (const bool custom : {false, true}) {
+          insets.cornerInsets = custom ? std::array<uint8_t, 2>{{80, 56}} : std::array<uint8_t, 2>{{24, 40}};
+          renderer.setViewableInsets(insets);
+          renderer.clearScreen();
+          GUI.drawReaderStatusBar(renderer, position, content, &config);
+          std::array<int, 4> bounds{{renderer.getScreenWidth(), renderer.getScreenHeight(), -1, -1}};
+          for (int y = 0; y < renderer.getScreenHeight(); ++y)
+            for (int x = 0; x < renderer.getScreenWidth(); ++x)
+              if (renderer.isPixelBlack(x, y)) {
+                bounds[0] = std::min(bounds[0], x);
+                bounds[1] = std::min(bounds[1], y);
+                bounds[2] = std::max(bounds[2], x);
+                bounds[3] = std::max(bounds[3], y);
+              }
+          if (!custom)
+            before = bounds;
+          else
+            valid &= bounds[0] > before[0] && bounds[2] < before[2] && bounds[1] == before[1] && bounds[3] == before[3];
+          capture(std::string("calibration-corners-") +
+                  (position == ReaderStatusBarPosition::Top ? "top-" : "bottom-") + (custom ? "custom-" : "default-") +
+                  std::to_string(rotation));
+        }
+      }
+    }
+    renderer.setViewableInsets(original);
+    renderer.setOrientation(orientation);
+    LOG_INF("SMOKE", "Corner clearance moves bar items horizontally only: %s", valid ? "passed" : "failed");
+    return valid;
+  }
   static bool statusBarOrigin(RenderLock& lock) {
     const auto original = renderer.getViewableInsets();
     const auto orientation = renderer.getOrientation();
     const auto theme = SETTINGS.uiTheme;
     bool valid = true;
-    for (const auto& insets : {ScreenInsets{{{15, 6, 3, 3}}}, ScreenInsets{{{4, 3, 3, 3}}}}) {
+    for (const auto& insets :
+         {ScreenInsets{}, ScreenInsets{{{0, 0, 0, 0}}}, ScreenInsets{{{15, 6, 3, 3}}}, ScreenInsets{{{4, 3, 3, 3}}}}) {
       renderer.setViewableInsets(insets);
       for (const auto variant :
            {CrossPointSettings::CLASSIC, CrossPointSettings::LYRA, CrossPointSettings::ROUNDEDRAFF}) {
@@ -785,7 +3209,7 @@ struct ScreenCalibrationSmokeTest {
       for (const bool custom : {false, true}) {
         renderer.setViewableInsets(custom ? ScreenInsets{{{32, 32, 32, 32}}} : ScreenInsets{});
         const int reserve = UITheme::getButtonHintsReserve(renderer);
-        valid &= reserve == (mappedInputManager.hasTouchHardware() ? 0 : custom ? 72 : 40);
+        valid &= reserve == (mappedInputManager.hasTouchHardware() ? 0 : custom ? 72 : 43);
         for (unsigned rotation = 0; rotation < 4; ++rotation) {
           renderer.setOrientation(static_cast<GfxRenderer::Orientation>(rotation));
           renderer.clearScreen();
@@ -816,9 +3240,35 @@ struct ScreenCalibrationSmokeTest {
     UITheme::getInstance().reload();
     renderer.setOrientation(GfxRenderer::Portrait);
     renderer.setViewableInsets(ScreenInsets{{{32, 32, 32, 32}}});
+    {
+      auto download = makeUniqueNoThrow<FontDownloadActivity>(renderer, mappedInputManager);
+      if (!download) return false;
+      download->manifestFamilies_ = makeUniqueNoThrow<FontDownloadActivity::ManifestFamily[]>(1);
+      if (!download->manifestFamilies_) return false;
+      download->manifestFamilyCount_ = 1;
+      download->manifestFamilies_[0].name = "Installed font";
+      download->manifestFamilies_[0].installed = true;
+      download->state_ = FontDownloadActivity::FAMILY_LIST;
+      applySharedUiTheme(download->app_, download->uiTarget_);
+      download->app_.setScreen(&FontDownloadActivity::listScreen, download.get());
+      valid &= download->rebuildListItems();
+      if (download->listItemCount_ != 1) return false;
+      valid &= !(download->listItems_[0].state & freeink::ui::StateDisabled);
+      download->render(std::move(lock));
+      capture("upstream-installed-font-selection");
+    }
     auto keyboard =
         std::make_unique<KeyboardEntryActivity>(renderer, mappedInputManager, "Password", "", 64, InputType::Password);
     keyboard->onEnter();
+    keyboard->text = "café";
+    keyboard->cursorPos = keyboard->text.size();
+    keyboard->passwordVisible = false;
+    keyboard->cursorMode = false;
+    valid &= keyboard->displayTextForCurrentState() == "***é";
+    keyboard->render(std::move(lock));
+    capture("upstream-password-utf8");
+    keyboard->text.clear();
+    keyboard->cursorPos = 0;
     keyboard->render(std::move(lock));
     const auto keys = keyboard->keyboardRect();
     const auto safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
@@ -960,6 +3410,39 @@ struct ScreenCalibrationSmokeTest {
 };
 std::optional<uint32_t> ScreenCalibrationSmokeTest::epubOffset;
 int ScreenCalibrationSmokeTest::epubWidth = 0;
+
+struct ReaderMenuOrientationSmokeTest {
+  template <typename Reader>
+  static bool resetCounter(Reader& reader, const std::string& cache) {
+    if (!Storage.ensureDirectoryExists(cache.c_str())) return false;
+    reader.stats = BookReadingStats::load(cache);
+    reader.stats.totalReadingSeconds = 3600;
+    if (!reader.stats.save(cache) || !BookReadingStats::remove(cache)) return false;
+    const auto reset = BookReadingStats::load(cache);
+    if (reset.counterId.bytes == StatsCounterId{}.bytes) return false;
+    reader.resetCurrentBookStatsAfterDelete();
+    if (reader.stats.totalReadingSeconds != 0 || reader.stats.counterId.bytes != reset.counterId.bytes) return false;
+    reader.stats.totalReadingSeconds = 60;
+    if (!reader.stats.save(cache)) return false;
+    const auto saved = BookReadingStats::load(cache);
+    return saved.totalReadingSeconds == 60 && saved.counterId.bytes == reset.counterId.bytes;
+  }
+  static bool resetCounters() {
+    auto epub = std::make_unique<Epub>("/books/counter.epub", "/.crosspoint");
+    const auto epubCache = epub->getCachePath();
+    EpubReaderActivity epubReader(renderer, mappedInputManager, std::move(epub),
+                                  EpubReaderActivity::BookReaderSettingsData{}, 1);
+    if (!resetCounter(epubReader, epubCache)) return false;
+    auto xtc = std::make_unique<Xtc>("/books/counter.xtc", "/.crosspoint");
+    const auto xtcCache = xtc->getCachePath();
+    XtcReaderActivity xtcReader(renderer, mappedInputManager, std::move(xtc), 1);
+    return resetCounter(xtcReader, xtcCache);
+  }
+  template <typename Reader>
+  static OptionPopup& popup(Reader& reader) {
+    return reader.quickActionsPopup;
+  }
+};
 
 namespace {
 
@@ -1144,6 +3627,15 @@ class SimulatorSmokeTest {
     if (!enabled()) return;
 
     try {
+      if (std::getenv("CROSSINK_SIMULATOR_SMOKE_TOUCH_AVAILABILITY")) {
+        tickTouchAvailability();
+        return;
+      }
+      static bool checkedSpaces = false;
+      if (!checkedSpaces && std::getenv("CROSSINK_SIMULATOR_SMOKE_UNICODE_SPACES")) {
+        checkedSpaces = true;
+        verifyUnicodeSpaces();
+      }
       tickImpl();
     } catch (const std::exception& e) {
       fail("Unhandled exception: %s", e.what());
@@ -1153,6 +3645,221 @@ class SimulatorSmokeTest {
   }
 
  private:
+  void tickTouchAvailability() {
+#if CROSSINK_APP_CAP_TOUCH
+    // Change the simulated hardware readiness without navigation or input.
+    // Exercise the real Home render and activity loop, as with EEGO's async init.
+    struct TouchAvailabilityHome : Activity {
+      HomeActivity home{::renderer, mappedInputManager};
+      unsigned renders = 0;
+      bool renderedTouch = false;
+      TouchAvailabilityHome() : Activity("Home", ::renderer, mappedInputManager) {}
+      bool isHomeActivity() const override { return true; }
+      void onEnter() override { home.onEnter(); }
+      void onExit() override { home.onExit(); }
+      void render(RenderLock&& lock) override {
+        ++renders;
+        renderedTouch = mappedInputManager.hasTouchHardware();
+        home.render(std::move(lock));
+      }
+    };
+    static TouchAvailabilityHome* home = nullptr;
+    static unsigned phase = 0;
+    static unsigned priorRenders = 0;
+    static unsigned stableTicks = 0;
+    static unsigned long started = millis();
+    if (millis() - started > 15000) fail("Touch availability did not refresh Home");
+    if (phase == 0) {
+      {
+        RenderLock lock;
+        SETTINGS.uiTheme = CrossPointSettings::UI_THEME::DASHBOARD;
+        UITheme::getInstance().reload();
+        BoardConfig::selectDevice(BoardConfig::Board::XteinkX4);
+      }
+      auto activity = std::make_unique<TouchAvailabilityHome>();
+      home = activity.get();
+      activityManager.replaceActivity(std::move(activity));
+      ++phase;
+      return;
+    }
+    RenderLock lock;
+    if (phase == 1) {
+      if (!home->renders || home->renderedTouch) return;
+      if (UITheme::getInstance().getMetrics().buttonHintsHeight <= 0) fail("Missing button fallback");
+      captureStatusBarScreen("dashboard-touch-starting");
+      priorRenders = home->renders;
+      BoardConfig::selectDevice(BoardConfig::Board::Sticky);
+      ++phase;
+    } else if (phase == 2) {
+      if (home->renders == priorRenders || !home->renderedTouch) return;
+      if (UITheme::getInstance().getMetrics().buttonHintsHeight != 0) fail("Touch retained hint space");
+      captureStatusBarScreen("dashboard-touch-ready");
+      priorRenders = home->renders;
+      ++phase;
+    } else if (phase == 3) {
+      if (home->renders != priorRenders) fail("Unchanged touch readiness repeated a render");
+      if (++stableTicks < 5) return;
+      BoardConfig::selectDevice(BoardConfig::Board::XteinkX4);
+      ++phase;
+    } else {
+      if (home->renders == priorRenders || home->renderedTouch) return;
+      captureStatusBarScreen("dashboard-touch-unavailable");
+      LOG_INF("SMOKE", "Simulator smoke test passed: touch availability refresh and button fallback");
+      std::_Exit(0);
+    }
+#else
+    fail("Touch availability regression requires a touch simulator");
+#endif
+  }
+
+  static void verifyFrontlightTouchRecovery() {
+#if CROSSINK_APP_CAP_TOUCH
+    if (!deviceUsesGlobalTouchscreenLock()) fail("Touch recovery regression requires the Picco touch-lock policy");
+    for (const bool reader : {false, true}) {
+      for (const bool inheritedRecovery : {false, true}) {
+        SETTINGS.disableReaderTouchscreen = 0;
+        mappedInputManager.setReaderMode(reader);
+        mappedInputManager.setTouchscreenRecoveryOverride(inheritedRecovery);
+        auto panel = std::make_unique<FrontlightPanelActivity>(renderer, mappedInputManager);
+        panel->onEnter();
+        if (!reader && !inheritedRecovery) {
+          activityManager.requestUpdateAndWait();
+          RenderLock lock;
+          panel->render(std::move(lock));
+        }
+        panel->simulatorActivateQuickAction(4);
+        if (!reader && !inheritedRecovery) {
+          RenderLock lock;
+          captureStatusBarScreen("picco-touch-disabled-recovery-hint");
+        }
+        if (!SETTINGS.disableReaderTouchscreen || !mappedInputManager.hasTouch())
+          fail("Frontlight panel lost touch after disabling it");
+        mappedInputManager.simulatorInjectTouchDown(100, 100);
+        mappedInputManager.simulatorInjectTouchRelease(100, 100);
+        int x = 0, y = 0;
+        if (!mappedInputManager.wasScreenTapped(x, y)) fail("Frontlight recovery blocked a real touch event");
+        mappedInputManager.simulatorClearInputFrame();
+        panel->simulatorActivateQuickAction(4);
+        if (SETTINGS.disableReaderTouchscreen) fail("Frontlight panel could not re-enable touch");
+        panel->simulatorActivateQuickAction(4);
+        panel->onExit();
+        if (!SETTINGS.disableReaderTouchscreen || mappedInputManager.hasTouch() != inheritedRecovery ||
+            mappedInputManager.isTouchscreenRecoveryOverrideEnabled() != inheritedRecovery)
+          fail("Frontlight panel did not restore the outer touch-lock state");
+      }
+    }
+    mappedInputManager.setReaderMode(false);
+    mappedInputManager.setTouchscreenRecoveryOverride(false);
+    using Action = ButtonShortcutController::ChordAction;
+    using Event = ButtonShortcutController::Event;
+    for (const auto action : {Action::Disabled, Action::RotateFlip, Action::ToggleTouchscreen}) {
+      for (const bool releaseUpFirst : {false, true}) {
+        SETTINGS.disableReaderTouchscreen = 1;
+        ButtonShortcutController controller;
+        const auto result = controller.updateUpDown(1, true, true, action, true);
+        if (result.event != Event::TouchscreenEscapeHatch || !dispatchButtonShortcut(result) ||
+            SETTINGS.disableReaderTouchscreen || !mappedInputManager.hasTouch())
+          fail("Up + Down did not restore touch outside the reader");
+        if (controller.updateUpDown(2, true, true, action, false).event != Event::None ||
+            controller.updateUpDown(3, !releaseUpFirst, releaseUpFirst, action, false).event != Event::None ||
+            !controller.updateUpDown(4, false, false, action, false).consumeInput)
+          fail("Recovery chord repeated or leaked a button release");
+        SETTINGS.disableReaderTouchscreen = 1;
+        if (!SETTINGS.loadFromFile() || SETTINGS.disableReaderTouchscreen)
+          fail("Recovered touch setting did not survive a reload");
+      }
+    }
+    // A reader without its own menu still opens recovery Settings instead of
+    // silently changing the user's touch preference (the TXT/Markdown path).
+    activityManager.replaceActivity(
+        std::make_unique<HomeReaderSmokeActivity>("TouchRecoveryReader", true, renderer, mappedInputManager));
+    activityManager.loop();
+    SETTINGS.disableReaderTouchscreen = 1;
+    if (!dispatchButtonShortcut({Event::TouchscreenEscapeHatch, true}) || !SETTINGS.disableReaderTouchscreen)
+      fail("Reader recovery changed the touchscreen preference");
+    activityManager.loop();
+    if (!activityManager.isCurrentActivityNamed("Settings") || !mappedInputManager.hasTouch())
+      fail("Reader recovery Settings is not usable");
+    LOG_INF("SMOKE", "Simulator smoke test passed: frontlight touch recovery and outside-reader Up + Down");
+    std::_Exit(0);
+#else
+    fail("Touch recovery regression requires touch hardware");
+#endif
+  }
+
+  static void verifyUnicodeSpaces() {
+    RenderLock lock;
+    // Deliberately omit every special space while providing a visible replacement.
+    static const EpdUnicodeInterval intervals[] = {{0x20, 0x20, 0}, {'M', 'M', 1}, {0xFFFD, 0xFFFD, 2}};
+    static const EpdGlyph glyphs[] = {{0, 0, 80, 0, 0, 0, 0}, {8, 8, 320, 0, 8, 8, 0}, {8, 8, 160, 0, 8, 8, 0}};
+    static const uint8_t bitmap[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    static const EpdFontData data = [] {
+      EpdFontData value{};
+      value.bitmap = bitmap;
+      value.glyph = glyphs;
+      value.intervals = intervals;
+      value.intervalCount = 3;
+      value.ascender = 8;
+      return value;
+    }();
+    static const EpdFont face(&data);
+    constexpr int fontId = -2009;
+    const EpdFontFamily family(&face);
+    renderer.insertFont(fontId, family);
+    const auto blank = [&] {
+      const auto* buffer = renderer.getFrameBuffer();
+      return std::all_of(buffer, buffer + renderer.getBufferSize(), [](uint8_t byte) { return byte == 0xFF; });
+    };
+    for (const uint32_t cp :
+         {0x00A0u, 0x1680u, 0x2000u, 0x2001u, 0x2002u, 0x2003u, 0x2004u, 0x2005u, 0x2006u, 0x2007u, 0x2008u,
+          0x2009u, 0x200Au, 0x200Bu, 0x2028u, 0x2029u, 0x202Fu, 0x205Fu, 0x2060u, 0x2063u, 0x3000u, 0xFEFFu}) {
+      char text[5]{};
+      *utf8AppendCodepoint(text, cp) = 0;
+      int32_t advance = 0;
+      int top = -1;
+      const int expected = fp4::toPixel(family.getSpaceAdvanceX(cp));
+      if (!renderer.getCodepointMetrics(fontId, cp, EpdFontFamily::REGULAR, advance, top) ||
+          advance != family.getSpaceAdvanceX(cp) || top != 0 ||
+          renderer.getTextAdvanceX(fontId, text, EpdFontFamily::REGULAR) != expected)
+        fail("Unicode space metrics mismatch U+%04X", cp);
+      renderer.clearScreen();
+      renderer.drawText(fontId, 40, 40, text);
+      renderer.drawTextRotated90CW(fontId, 40, 200, text);
+      const int scaled = renderer.drawScaledCodepoint(fontId, cp, EpdFontFamily::REGULAR, 40, 80, 512);
+      if (scaled != fp4::toPixel(advance * 2) || !blank()) fail("Unicode space painted ink U+%04X", cp);
+      // A following glyph must land exactly after the measured blank advance.
+      char followed[8]{};
+      char* end = utf8AppendCodepoint(followed, cp);
+      *end++ = 'M';
+      *end = 0;
+      renderer.drawText(fontId, 40, 40, followed);
+      if (!renderer.isPixelBlack(40 + expected, 40)) fail("Unicode space cursor mismatch U+%04X", cp);
+    }
+    renderer.clearScreen();
+    renderer.drawScaledCodepoint(fontId, 0x2603, EpdFontFamily::REGULAR, 40, 80, 256);
+    if (blank()) fail("Unicode spaces suppressed an unrelated missing-glyph box");
+    static const EpdUnicodeInterval oghamInterval[] = {{0x1680, 0x1680, 1}};
+    static const EpdFontData oghamData = [] {
+      auto value = data;
+      value.intervals = oghamInterval;
+      value.intervalCount = 1;
+      return value;
+    }();
+    static const EpdFont oghamFace(&oghamData);
+    renderer.removeFont(fontId);
+    renderer.insertFont(fontId, EpdFontFamily(&oghamFace));
+    renderer.clearScreen();
+    renderer.drawText(fontId, 40, 40, "\xE1\x9A\x80");
+    if (blank() || renderer.getTextAdvanceX(fontId, "\xE1\x9A\x80", EpdFontFamily::REGULAR) != 20)
+      fail("Native Ogham stemline or advance was lost");
+    renderer.clearScreen();
+    renderer.drawScaledCodepoint(fontId, 0x1680, EpdFontFamily::REGULAR, 40, 80, 512);
+    if (blank()) fail("Scaled native Ogham stemline was lost");
+    renderer.removeFont(fontId);
+    renderer.clearScreen();
+    LOG_INF("SMOKE", "Unicode space metrics, blank rendering, rotation and scaling passed");
+  }
+
   enum class ScriptActionType : uint8_t {
     Press,
     Release,
@@ -1172,6 +3879,8 @@ class SimulatorSmokeTest {
     AssertTtfProfileNative,
     OpenSmokeBook,
     OpenHomeSwipeScreen,
+    OpenBackSwipeBrowser,
+    AssertBackSwipeBrowser,
     OpenFrontlightSettings,
     ClearFrontlightSyncBook,
     PrepareFrontlightSync,
@@ -1184,6 +3893,7 @@ class SimulatorSmokeTest {
     TouchDown,
     TouchDrawerHandle,
     TouchFrontlightQuickAction,
+    TouchReaderTopDrawerHome,
     TouchMove,
     TouchRelease,
     AssertReaderMenu,
@@ -1208,6 +3918,7 @@ class SimulatorSmokeTest {
 
   uint8_t savedChapterShortcuts[7]{};
   uint32_t lastInjectedHomeAt = 0;
+  bool reopenedRuledLayout = false;
   SmokeStep step = SmokeStep::Start;
   int settleFrames = 0;
   const char* activeStepName = nullptr;
@@ -1225,6 +3936,7 @@ class SimulatorSmokeTest {
   unsigned supportPhase = 0;
   std::string priorSupportExport;
   unsigned filenameFontPhase = 0;
+  unsigned filenameFontErrorPhase = 0;
   unsigned hyphenationPhase = 0;
   unsigned aboutPhase = 0;
   unsigned aboutPass = 0;
@@ -1357,13 +4069,214 @@ class SimulatorSmokeTest {
     LOG_INF("SMOKE", "Using theme index %d", theme);
   }
 
+  static void verifyGestureShortcutChanges() {
+    JsonDocument original;
+    SETTINGS.toJson(original);
+    using C = CrossPointSettings;
+    const auto all = getSettingsList();
+    for (const auto& setting : getBaseSettingsList()) {
+      if (settingKeyIs(setting, "touchReaderControls") || settingKeyIs(setting, "longPressButtonBehavior"))
+        fail("Retired setting still in shared device/web catalog");
+    }
+    for (const uint8_t legacyMode :
+         {C::OFF, C::CHAPTER_SKIP, C::FONT_SIZE_CHANGE, C::ORIENTATION_CHANGE, C::ORIENTATION_FLIP}) {
+      JsonDocument old;
+      old["touchReaderControls"] = 0;
+      old["longPressButtonBehavior"] = legacyMode;
+      old["pageTurnGesture"] = C::SWIPE_ONLY;
+      old["previousPageGesture"] = C::INVERTED_TAP;
+      SETTINGS.fromJson(old.as<JsonVariantConst>());
+      const uint8_t left = legacyMode == C::CHAPTER_SKIP         ? C::SIDE_PREVIOUS_CHAPTER
+                           : legacyMode == C::FONT_SIZE_CHANGE   ? C::SIDE_DECREASE_FONT
+                           : legacyMode == C::ORIENTATION_FLIP   ? C::SIDE_ROTATE_FLIP
+                           : legacyMode == C::ORIENTATION_CHANGE ? C::SIDE_ROTATE_CLOCKWISE
+                                                                 : uint8_t{C::IGNORE};
+      const uint8_t right = legacyMode == C::CHAPTER_SKIP         ? C::SIDE_NEXT_CHAPTER
+                            : legacyMode == C::FONT_SIZE_CHANGE   ? C::SIDE_INCREASE_FONT
+                            : legacyMode == C::ORIENTATION_FLIP   ? C::SIDE_ROTATE_FLIP
+                            : legacyMode == C::ORIENTATION_CHANGE ? C::SIDE_ROTATE_COUNTERCLOCKWISE
+                                                                  : uint8_t{C::IGNORE};
+      if (SETTINGS.frontButtonLeftLong != left || SETTINGS.frontButtonRightLong != right ||
+          SETTINGS.disablePageTurnGestures || SETTINGS.pageTurnGesture != C::SWIPE_ONLY ||
+          SETTINGS.previousPageGesture != C::INVERTED_TAP)
+        fail("Legacy front/touch migration failed");
+      old["frontButtonLeftLong"] = C::LIBRARY;
+      SETTINGS.fromJson(old.as<JsonVariantConst>());
+      if (SETTINGS.frontButtonLeftLong != C::LIBRARY || SETTINGS.frontButtonRightLong != right)
+        fail("Partial front migration replaced explicit choice");
+      JsonDocument saved;
+      SETTINGS.toJson(saved);
+      if (!saved["touchReaderControls"].isNull() || !saved["longPressButtonBehavior"].isNull())
+        fail("Retired settings exported again");
+      SETTINGS.fromJson(saved.as<JsonVariantConst>());
+      if (SETTINGS.frontButtonLeftLong != C::LIBRARY || SETTINGS.frontButtonRightLong != right)
+        fail("Front assignments did not survive round trip");
+    }
+    for (const auto catalog :
+         {ShortcutOptionCatalog::PowerButton, ShortcutOptionCatalog::ButtonChord, ShortcutOptionCatalog::LongPress,
+          ShortcutOptionCatalog::HomeButton, ShortcutOptionCatalog::SideButton}) {
+      const auto setting = buildShortcutSetting(StrId::STR_LONG_PRESS_ACTION, &C::shortPwrBtn, "test", catalog);
+      const auto raw = shortcutRawValue(catalog, C::TOGGLE_PAGE_TURN_GESTURES);
+      if (gpio.hasTouch() &&
+          (raw == SHORTCUT_OPTION_UNAVAILABLE ||
+           std::find(setting.enumRawValues.begin(), setting.enumRawValues.end(), raw) == setting.enumRawValues.end()))
+        fail("Page gesture shortcut missing from catalog");
+    }
+    std::filesystem::create_directories("fs_/page-button-end");
+    for (const char* name : {"a.epub", "b.epub"}) {
+      const auto path = std::filesystem::path("fs_/page-button-end") / name;
+      FILE* file = std::fopen(path.c_str(), "wb");
+      if (!file) fail("Cannot create page-button end-menu fixture");
+      std::fclose(file);
+    }
+    // Page-only buttons should respond before release, exactly once per press.
+    SETTINGS.frontButtonLeftLong = SETTINGS.frontButtonRightLong = C::IGNORE;
+    SETTINGS.sideButtonUpLong = SETTINGS.sideButtonDownLong = C::IGNORE;
+    SETTINGS.sideButtonUpShort = C::PREVIOUS_PAGE;
+    SETTINGS.sideButtonDownShort = C::PAGE_TURN;
+    mappedInputManager.setReaderMode(true);
+    for (const auto button : {MappedInputManager::Button::Left, MappedInputManager::Button::Right,
+                              MappedInputManager::Button::Up, MappedInputManager::Button::Down}) {
+      ReaderButtonShortcuts tracker;
+      const auto action = (button == MappedInputManager::Button::Left || button == MappedInputManager::Button::Up)
+                              ? C::PREVIOUS_PAGE
+                              : C::PAGE_TURN;
+      for (const unsigned long start : {100UL, 2000UL}) {
+        mappedInputManager.simulatorInjectPress(button);
+        const auto result = tracker.update(mappedInputManager, start);
+        if (!result.consumed || !result.triggered || result.longPress || result.action != action)
+          fail("Page-only button did not fire on press");
+        mappedInputManager.simulatorClearInputFrame();
+        if (tracker.update(mappedInputManager, start + 1000).triggered) fail("Page-only hold repeated");
+        mappedInputManager.simulatorInjectRelease(button);
+        // End-of-book menus run before the reader tracker: they must not see
+        // the release from the page turn that opened them.
+        EndOfBookOptions suggestions(renderer);
+        suggestions.loadOnce("/page-button-end/a.epub");
+        if (!suggestions.menuActive()) fail("Page-button end-menu fixture has no suggestions");
+        mappedInputManager.setMenuMode(true);
+        if (suggestions.handleMenuInput(mappedInputManager,
+                                        mappedInputManager.wasReleased(MappedInputManager::Button::Confirm),
+                                        nullptr) != EndOfBookOptions::Action::None)
+          fail("Page-button release moved the end-of-book menu");
+        mappedInputManager.setMenuMode(false);
+        if (mappedInputManager.wasReleased(button) || tracker.update(mappedInputManager, start + 1100).triggered)
+          fail("Page-only release was not swallowed");
+        mappedInputManager.simulatorClearInputFrame();
+        mappedInputManager.update();
+        if (tracker.update(mappedInputManager, start + 1200).triggered) fail("Page-only release repeated");
+      }
+      mappedInputManager.simulatorInjectPress(button);
+      mappedInputManager.simulatorClearInputFrame();
+      ReaderButtonShortcuts freshTracker;
+      if (freshTracker.update(mappedInputManager, 4000).triggered) fail("Already-held button fired on reader entry");
+      mappedInputManager.simulatorInjectRelease(button);
+      if (freshTracker.update(mappedInputManager, 4100).triggered) fail("Untracked release fired a shortcut");
+      mappedInputManager.simulatorClearInputFrame();
+    }
+    // Non-page shortcuts still wait for release even without a long action.
+    SETTINGS.sideButtonUpShort = C::LIBRARY;
+    ReaderButtonShortcuts nonPageTracker;
+    mappedInputManager.simulatorInjectPress(MappedInputManager::Button::Up);
+    if (nonPageTracker.update(mappedInputManager, 100).triggered) fail("Non-page shortcut fired on press");
+    mappedInputManager.simulatorClearInputFrame();
+    mappedInputManager.simulatorInjectRelease(MappedInputManager::Button::Up);
+    const auto nonPage = nonPageTracker.update(mappedInputManager, 200);
+    if (!nonPage.triggered || nonPage.longPress || nonPage.action != C::LIBRARY)
+      fail("Non-page shortcut did not fire on release");
+    mappedInputManager.simulatorClearInputFrame();
+    static_assert(ReaderUtils::SKIP_HOLD_MS == 600);
+    SETTINGS.frontButtonLeftLong = C::LIBRARY;
+    SETTINGS.frontButtonRightLong = C::FORCE_REFRESH;
+    mappedInputManager.setReaderMode(true);
+    for (const auto button : {MappedInputManager::Button::Left, MappedInputManager::Button::Right}) {
+      ReaderButtonShortcuts tracker;
+      mappedInputManager.simulatorInjectPress(button);
+      auto result = tracker.update(mappedInputManager, 100);
+      if (result.triggered || !result.consumed) fail("Front shortcut fired on press");
+      mappedInputManager.simulatorClearInputFrame();
+      if (tracker.update(mappedInputManager, 699).triggered) fail("Front hold fired before 600 ms");
+      result = tracker.update(mappedInputManager, 700);
+      if (!result.triggered || !result.longPress || !result.front ||
+          result.action != (button == MappedInputManager::Button::Left ? C::LIBRARY : C::FORCE_REFRESH))
+        fail("Independent front long action failed");
+      if (tracker.update(mappedInputManager, 2000).triggered) fail("Front hold repeated");
+      mappedInputManager.suppressNextFrontRelease(button);
+      if (mappedInputManager.isPressed(button)) fail("Front hold leaked into shortcut destination");
+      mappedInputManager.simulatorClearInputFrame();
+      mappedInputManager.simulatorInjectRelease(button);
+      if (mappedInputManager.wasReleased(button) || tracker.update(mappedInputManager, 2100).triggered)
+        fail("Front hold leaked a release/page turn");
+      mappedInputManager.simulatorClearInputFrame();
+      mappedInputManager.simulatorInjectPress(button);
+      tracker.update(mappedInputManager, 2200);
+      mappedInputManager.simulatorClearInputFrame();
+      mappedInputManager.simulatorInjectRelease(button);
+      result = tracker.update(mappedInputManager, 2300);
+      if (!result.triggered || result.longPress ||
+          result.action != (button == MappedInputManager::Button::Left ? C::PREVIOUS_PAGE : C::PAGE_TURN))
+        fail("Short page turn lost after front long action");
+      mappedInputManager.simulatorClearInputFrame();
+    }
+    for (const auto trigger : {QuickLockTrigger::FrontLeftLong, QuickLockTrigger::FrontRightLong}) {
+      ButtonShortcutController lock;
+      lock.toggleQuickLock(100, trigger);
+      const bool left = trigger == QuickLockTrigger::FrontLeftLong;
+      if (lock.tryUnlockFront(200, left, left, false, !left, !left, false, 700)) fail("Front unlocked on press");
+      if (!lock.tryUnlockFront(900, left, false, false, !left, false, false, 700) || lock.isQuickLocked())
+        fail("Front Quick Lock could not unlock");
+    }
+    QuickActions::applyTrigger(SETTINGS, QuickActions::Trigger::FrontLeftLong);
+    QuickActions::synchronize(SETTINGS);
+    if (SETTINGS.frontButtonLeftLong != C::QUICK_ACTIONS) fail("Front Quick Actions trigger lost");
+    QuickActions::applyTrigger(SETTINGS, QuickActions::Trigger::FrontRightLong);
+    if (SETTINGS.frontButtonLeftLong != C::IGNORE || SETTINGS.frontButtonRightLong != C::QUICK_ACTIONS)
+      fail("Front Quick Actions exclusivity failed");
+#if CROSSINK_APP_CAP_TOUCH
+    SETTINGS.pageTurnGesture = SETTINGS.previousPageGesture = C::TAP_AND_SWIPE;
+    SETTINGS.disablePageTurnGestures = 0;
+    const int w = renderer.getScreenWidth(), h = renderer.getScreenHeight();
+    for (const bool paused : {false, true}) {
+      if (paused && !dispatchShortcutAction(C::TOGGLE_PAGE_TURN_GESTURES)) fail("Cannot pause page gestures");
+      for (const bool locked : {false, true}) {
+        SETTINGS.disableReaderTouchscreen = locked;
+        mappedInputManager.simulatorInjectTouchDown(w / 2, h * 3 / 4);
+        mappedInputManager.simulatorInjectTouchRelease(w / 2, h / 4);
+        if (ReaderUtils::isTouchMenuGesture(mappedInputManager) != !locked) fail("Reader menu gate regression");
+        mappedInputManager.simulatorClearInputFrame();
+        mappedInputManager.simulatorInjectTouchDown(w / 2, 1);
+        mappedInputManager.simulatorInjectTouchRelease(w / 2, h / 2);
+        if (mappedInputManager.wasReaderLightPanelGesture() != !locked) fail("Frontlight gate regression");
+        mappedInputManager.simulatorClearInputFrame();
+        mappedInputManager.simulatorInjectTouchDown(w * 3 / 4, h / 2);
+        mappedInputManager.simulatorInjectTouchRelease(w * 3 / 4, h / 2);
+        const auto tap = ReaderUtils::detectTouchPageTurn(renderer, mappedInputManager);
+        if (tap.tapped != !locked || tap.next != (!locked && !paused)) fail("Page pause blocked other taps");
+        mappedInputManager.simulatorClearInputFrame();
+        mappedInputManager.simulatorInjectTouchDown(w * 3 / 4, h / 2);
+        mappedInputManager.simulatorInjectTouchRelease(w / 4, h / 2);
+        const auto swipe = ReaderUtils::detectTouchPageTurn(renderer, mappedInputManager);
+        if (swipe.next != (!locked && !paused)) fail("Page swipe pause regression");
+        mappedInputManager.simulatorClearInputFrame();
+      }
+    }
+    if (!dispatchShortcutAction(C::TOGGLE_PAGE_TURN_GESTURES) || SETTINGS.disablePageTurnGestures ||
+        SETTINGS.pageTurnGesture != C::TAP_AND_SWIPE)
+      fail("Cannot restore page gestures");
+#endif
+    mappedInputManager.setReaderMode(false);
+    SETTINGS.fromJson(original.as<JsonVariantConst>());
+    LOG_INF("SMOKE", "Gesture shortcut migration, catalogs, gates, front releases and lock checks passed");
+  }
+
   static void verifyMixedPageGestures() {
 #if CROSSINK_APP_CAP_TOUCH
     if (!gpio.hasTouch()) return;
     const uint8_t savedNext = SETTINGS.pageTurnGesture;
     const uint8_t savedPrevious = SETTINGS.previousPageGesture;
     const int width = renderer.getScreenWidth();
-    const int y = renderer.getScreenHeight() / 2;
+    const int height = renderer.getScreenHeight();
+    const int y = height / 2;
     mappedInputManager.setReaderMode(true);
     for (uint8_t next = 0; next < CrossPointSettings::PAGE_TURN_GESTURE_COUNT; ++next) {
       for (uint8_t previous = 0; previous < CrossPointSettings::PAGE_TURN_GESTURE_COUNT; ++previous) {
@@ -1375,17 +4288,19 @@ class SimulatorSmokeTest {
         const bool previousTap = previous == CrossPointSettings::TAP_AND_SWIPE ||
                                  previous == CrossPointSettings::TAP_ONLY ||
                                  previous == CrossPointSettings::INVERTED_TAP;
-        for (const int x : {0, width / 3 - 1, width / 3, width * 2 / 3 - 1, width * 2 / 3, width - 1}) {
-          mappedInputManager.simulatorInjectTouchDown(x, y);
-          mappedInputManager.simulatorInjectTouchRelease(x, y);
-          const auto result = ReaderUtils::detectTouchPageTurn(renderer, mappedInputManager);
-          const bool nextZone = inverted ? x < width * 2 / 3 : x >= width / 3;
-          const bool expectedNext = nextTap && (!previousTap || nextZone);
-          const bool expectedPrevious = previousTap && (!nextTap || !nextZone);
-          if (!result.tapped || result.next != expectedNext || result.prev != expectedPrevious) {
-            fail("Mixed page tap mismatch: next=%u previous=%u x=%d", next, previous, x);
+        for (const int tapY : {0, height / 10, y, height * 9 / 10, height - 1}) {
+          for (const int x : {0, width / 3 - 1, width / 3, width * 2 / 3 - 1, width * 2 / 3, width - 1}) {
+            mappedInputManager.simulatorInjectTouchDown(x, tapY);
+            mappedInputManager.simulatorInjectTouchRelease(x, tapY);
+            const auto result = ReaderUtils::detectTouchPageTurn(renderer, mappedInputManager);
+            const bool nextZone = inverted ? x < width * 2 / 3 : x >= width / 3;
+            const bool expectedNext = nextTap && (!previousTap || nextZone);
+            const bool expectedPrevious = previousTap && (!nextTap || !nextZone);
+            if (!result.tapped || result.next != expectedNext || result.prev != expectedPrevious) {
+              fail("Mixed page tap mismatch: next=%u previous=%u x=%d", next, previous, x);
+            }
+            mappedInputManager.simulatorClearInputFrame();
           }
-          mappedInputManager.simulatorClearInputFrame();
         }
         for (const bool right : {false, true}) {
           const int startX = right ? 1 : width - 2;
@@ -1404,10 +4319,29 @@ class SimulatorSmokeTest {
         }
       }
     }
+    // Real vertical swipes must never also produce a page tap.
+    for (const bool fromTop : {false, true}) {
+      const int startY = fromTop ? 1 : height - 2;
+      const int endY = fromTop ? height / 2 : height / 4;
+      mappedInputManager.simulatorInjectTouchDown(width / 2, startY);
+      mappedInputManager.simulatorInjectTouchRelease(width / 2, endY);
+      const auto swipe = ReaderUtils::detectTouchPageTurn(renderer, mappedInputManager);
+      if (swipe.tapped || swipe.prev || swipe.next ||
+          !(fromTop ? (mappedInputManager.wasLightPanelGesture() || mappedInputManager.wasMenuGesture())
+                    : mappedInputManager.wasBottomEdgeUpSwipe()))
+        fail("Vertical edge swipe leaked into a page turn or lost its gesture");
+      mappedInputManager.simulatorClearInputFrame();
+    }
+    JsonDocument original;
+    SETTINGS.toJson(original);
+    const auto orientation = renderer.getOrientation();
+    if (!StatusBarFeatureSmokeTest::tapRouting()) fail("Reader status-bar tap routing failed");
+    SETTINGS.fromJson(original.as<JsonVariantConst>());
+    renderer.setOrientation(orientation);
     SETTINGS.pageTurnGesture = savedNext;
     SETTINGS.previousPageGesture = savedPrevious;
     mappedInputManager.setReaderMode(false);
-    LOG_INF("SMOKE", "All 25 mixed page gesture combinations passed");
+    LOG_INF("SMOKE", "All 25 mixed page gesture combinations passed, including edge taps and vertical swipes");
 #endif
   }
 
@@ -1492,10 +4426,804 @@ class SimulatorSmokeTest {
     std::fclose(image);
   }
 
+#if CROSSINK_APP_CAP_TOUCH
+  static std::pair<int, int> homeCoverTouchPoint(const int coverIndex) {
+    RenderLock lock;
+    for (int y = 32; y < renderer.getScreenHeight() - 32; y += 4) {
+      for (int x = 32; x < renderer.getScreenWidth() - 32; x += 4) {
+        int index = -1;
+        if (TouchRegistry::getInstance().hitTest(x, y, TouchRegistry::Cover, index) && index == coverIndex)
+          return {x, y};
+      }
+    }
+    fail("Home cover target %d is unavailable in theme %u", coverIndex, SETTINGS.uiTheme);
+  }
+#endif
+
+  static void verifyHomeCoverMenus() {
+#if CROSSINK_APP_CAP_TOUCH
+    constexpr const char* firstPath = "/books/first-cover.txt";
+    constexpr const char* secondPath = "/books/second-cover.txt";
+    for (const char* path : {secondPath, firstPath}) {
+      if (!Storage.writeFile(path, "Home cover fixture")) fail("Cannot write Home cover fixture");
+      RECENT_BOOKS.addOrUpdateBook(path, path == firstPath ? "First book" : "Second book", {}, {},
+                                   RecentBook::CoverState::Missing);
+    }
+
+    const auto frame = [] {
+      activityManager.loop();
+      mappedInputManager.simulatorClearInputFrame();
+    };
+    for (int theme = 0; theme < CrossPointSettings::UI_THEME_COUNT; ++theme) {
+      SETTINGS.uiTheme = static_cast<uint8_t>(theme);
+      UITheme::getInstance().reload();
+      activityManager.replaceActivity(std::make_unique<HomeActivity>(renderer, mappedInputManager, HomeMenuItem::NONE,
+                                                                     HalDisplay::FAST_REFRESH, firstPath));
+      frame();
+      activityManager.requestUpdateAndWait();
+
+      const bool multipleCovers = theme == CrossPointSettings::LYRA_3_COVERS ||
+                                  theme == CrossPointSettings::LYRA_CAROUSEL || theme == CrossPointSettings::COVER_GRID;
+      const auto [x, y] = homeCoverTouchPoint(multipleCovers ? 1 : 0);
+      uint64_t coverGridBefore = 0;
+      if (theme == CrossPointSettings::COVER_GRID) {
+        RenderLock lock;
+        coverGridBefore = hashBytes(renderer.getFrameBuffer(), renderer.getBufferSize());
+      }
+
+      if (theme == CrossPointSettings::LYRA_CAROUSEL) {
+        mappedInputManager.simulatorInjectTouchDown(x, y);
+        frame();
+        mappedInputManager.simulatorInjectTouchMove(x, y + 70);
+        frame();
+        delay(525);
+        frame();
+        if (!activityManager.isCurrentActivityNamed("Home")) fail("Cover drag opened the book menu");
+        mappedInputManager.simulatorInjectTouchRelease(x, y + 70);
+        frame();
+        // The carousel may have moved the side cover on the drag's touch-down.
+        activityManager.replaceActivity(std::make_unique<HomeActivity>(renderer, mappedInputManager, HomeMenuItem::NONE,
+                                                                       HalDisplay::FAST_REFRESH, firstPath));
+        frame();
+        activityManager.requestUpdateAndWait();
+      }
+
+      mappedInputManager.simulatorInjectTouchDown(x, y);
+      frame();
+      delay(525);
+      frame();
+      const auto* menu = dynamic_cast<FileBrowserActionActivity*>(activityManager.simulatorCurrentActivity());
+      if (!menu || menu->simulatorTitle() != (multipleCovers ? "Second book" : "First book"))
+        fail("Hold opened the wrong book menu in theme %d", theme);
+
+      mappedInputManager.simulatorInjectTouchRelease(x, y);
+      frame();
+      if (!activityManager.isCurrentActivityNamed("FileBrowserAction"))
+        fail("Opening release activated or dismissed the book menu in theme %d", theme);
+
+      activityManager.requestUpdateAndWait();
+      {
+        RenderLock lock;
+        captureStatusBarScreen(("home-cover-menu-" + std::to_string(theme)).c_str());
+      }
+
+      if (theme == CrossPointSettings::CLASSIC) {
+        Rect deleteRect;
+        {
+          RenderLock lock;
+          deleteRect = menu->simulatorOptionRect(1);  // Rename, then Delete.
+        }
+        if (deleteRect.width <= 0 || deleteRect.height <= 0) fail("Delete is missing from the Home book menu");
+        const int deleteX = deleteRect.x + deleteRect.width / 2;
+        const int deleteY = deleteRect.y + deleteRect.height / 2;
+        mappedInputManager.simulatorInjectTouchDown(deleteX, deleteY);
+        frame();
+        mappedInputManager.simulatorInjectTouchRelease(deleteX, deleteY);
+        frame();
+        if (!activityManager.isCurrentActivityNamed("Confirmation") || !Storage.exists(firstPath))
+          fail("Home Delete did not ask for confirmation");
+        mappedInputManager.simulatorInjectPress(MappedInputManager::Button::Back);
+        frame();
+        mappedInputManager.simulatorInjectRelease(MappedInputManager::Button::Back);
+        frame();
+        frame();
+        if (!Storage.exists(firstPath)) fail("Cancelling Home Delete removed the book");
+      } else {
+        mappedInputManager.simulatorInjectTouchDown(0, 0);
+        frame();
+        mappedInputManager.simulatorInjectTouchRelease(0, 0);
+        frame();
+      }
+      if (!activityManager.isCurrentActivityNamed("Home")) fail("Book menu did not return to Home in theme %d", theme);
+
+      if (theme == CrossPointSettings::COVER_GRID) {
+        activityManager.requestUpdateAndWait();
+        {
+          RenderLock lock;
+          if (hashBytes(renderer.getFrameBuffer(), renderer.getBufferSize()) != coverGridBefore)
+            fail("Cover Grid retained the long-press highlight after dismissal");
+        }
+        mappedInputManager.simulatorInjectTouchDown(x, y);
+        frame();
+        mappedInputManager.simulatorInjectTouchRelease(x, y);
+        frame();
+        if (!activityManager.isReaderActivity() || activityManager.getCurrentBookPath() != secondPath)
+          fail("Short tap stopped opening the selected Cover Grid book");
+      }
+    }
+    LOG_INF("SMOKE", "Simulator smoke test passed: Home cover menus in all eight themes");
+    std::_Exit(0);
+#else
+    fail("Home cover menus require a touch simulator");
+#endif
+  }
+
+  static void verifyIntervalLayout() {
+    RenderLock lock;
+    applyRequestedTheme();
+    const auto savedInsets = renderer.getViewableInsets();
+    const auto savedOrientation = renderer.getOrientation();
+    const auto savedScale = SETTINGS.uiScale;
+    MappedInputManager input(gpio, renderer);
+    input.setMenuMode(true);
+    ButtonNavigator::setMappedInputManager(input);
+    // Calibration moves the header. Absolute content coordinates must not
+    // creep back in when device geometry or UI scale changes.
+    for (const auto orientation : {GfxRenderer::Portrait, GfxRenderer::LandscapeClockwise,
+                                   GfxRenderer::PortraitInverted, GfxRenderer::LandscapeCounterClockwise}) {
+      renderer.setOrientation(orientation);
+      for (const uint8_t scale : {CrossPointSettings::UI_SCALE_SMALL, CrossPointSettings::UI_SCALE_LARGE}) {
+        SETTINGS.uiScale = scale;
+        for (const bool calibrated : {false, true}) {
+          renderer.setViewableInsets(calibrated ? ScreenInsets{{{32, 16, 24, 12}}} : ScreenInsets{});
+          IntervalSelectionActivity autoTurn(renderer, input, "AutoTurnLayout", StrId::STR_AUTO_TURN_INTERVAL_SECONDS,
+                                             30, 5, 120, 1, 5, StrId::STR_NONE_OPT, true);
+          autoTurn.onEnter();
+          if (!SliderOrientationSmokeTest::clearsHeader(autoTurn))
+            fail("Auto page turn overlaps header (orientation=%d scale=%d calibrated=%d)", orientation, scale,
+                 calibrated);
+          if (input.hasTouchHardware() && !SliderOrientationSmokeTest::routesTouches(autoTurn))
+            fail("Auto page turn touch targets do not follow the controls (orientation=%d)", orientation);
+          autoTurn.render(std::move(lock));
+          captureStatusBarScreen(("auto-turn-" + std::to_string(orientation) + "-scale-" + std::to_string(scale) +
+                                  (calibrated ? "-calibrated" : ""))
+                                     .c_str());
+          autoTurn.onExit();
+        }
+      }
+    }
+    renderer.setViewableInsets(savedInsets);
+    renderer.setOrientation(savedOrientation);
+    SETTINGS.uiScale = savedScale;
+    ButtonNavigator::setMappedInputManager(mappedInputManager);
+  }
+
+  static void verifyMenuOrientation() {
+    RenderLock lock;
+    applyRequestedTheme();
+    using B = MappedInputManager::Button;
+    using C = CrossPointSettings;
+    JsonDocument original;
+    SETTINGS.toJson(original);
+    const auto savedOrientation = renderer.getOrientation();
+    MappedInputManager input(gpio, renderer);
+    ButtonNavigator::setMappedInputManager(input);
+    const auto edge = [&](const uint8_t physical, const bool pressed) {
+      constexpr SDL_Scancode keys[] = {SDL_SCANCODE_ESCAPE, SDL_SCANCODE_RETURN, SDL_SCANCODE_LEFT,
+                                       SDL_SCANCODE_RIGHT,  SDL_SCANCODE_UP,     SDL_SCANCODE_DOWN};
+      gpio.beginFrame();
+      SDL_Event event{};
+      event.type = pressed ? SDL_KEYDOWN : SDL_KEYUP;
+      event.key.keysym.scancode = keys[physical];
+      if (SDL_PushEvent(&event) != 1) fail("Cannot inject physical menu button");
+      input.update();
+    };
+    size_t checks = 0;
+    // Include custom front slots and reader-specific assignments, not just the defaults.
+    for (const bool custom : {false, true}) {
+      SETTINGS.frontButtonBack = custom ? HalGPIO::BTN_CONFIRM : HalGPIO::BTN_BACK;
+      SETTINGS.frontButtonConfirm = custom ? HalGPIO::BTN_BACK : HalGPIO::BTN_CONFIRM;
+      SETTINGS.frontButtonLeft = HalGPIO::BTN_LEFT;
+      SETTINGS.frontButtonRight = HalGPIO::BTN_RIGHT;
+      SETTINGS.readerFrontButtonBack = HalGPIO::BTN_LEFT;
+      SETTINGS.readerFrontButtonConfirm = HalGPIO::BTN_RIGHT;
+      SETTINGS.readerFrontButtonLeft = HalGPIO::BTN_BACK;
+      SETTINGS.readerFrontButtonRight = HalGPIO::BTN_CONFIRM;
+      for (const bool reader : {false, true}) {
+        input.setReaderMode(reader);
+        for (const bool readerMapping : {false, true}) {
+          SETTINGS.readerFrontButtonsEnabled = readerMapping;
+          for (const uint8_t aware : {C::FRONT_ORIENTATION_AWARE_OFF, C::FRONT_ORIENTATION_AWARE_NAV_BUTTONS,
+                                      C::FRONT_ORIENTATION_AWARE_ALL_BUTTONS}) {
+            SETTINGS.frontButtonOrientationAware = aware;
+            for (const bool sideAware : {false, true}) {
+              SETTINGS.sideButtonOrientationAware = sideAware;
+              for (int rotation = 0; rotation < 4; ++rotation) {
+                SETTINGS.orientation = (rotation + 1) % 4;  // A menu may rotate independently of the book.
+                renderer.setOrientation(static_cast<GfxRenderer::Orientation>(rotation));
+                input.setMenuMode(true);
+                // Reproduce a theme's temporary portrait hint pass while input is dispatched.
+                renderer.setOrientation(GfxRenderer::Portrait);
+                const bool swap =
+                    rotation == GfxRenderer::LandscapeCounterClockwise || rotation == GfxRenderer::PortraitInverted;
+                const bool useReader = reader && readerMapping;
+                const uint8_t back = useReader ? SETTINGS.readerFrontButtonBack : SETTINGS.frontButtonBack;
+                const uint8_t confirm = useReader ? SETTINGS.readerFrontButtonConfirm : SETTINGS.frontButtonConfirm;
+                const uint8_t left = useReader ? SETTINGS.readerFrontButtonLeft : SETTINGS.frontButtonLeft;
+                const uint8_t right = useReader ? SETTINGS.readerFrontButtonRight : SETTINGS.frontButtonRight;
+                const uint8_t expected[] = {back, confirm, swap ? right : left, swap ? left : right};
+                const auto labels = input.mapLabels("Back", "Confirm", "Up", "Down");
+                const char* physicalLabels[] = {labels.btn1, labels.btn2, labels.btn3, labels.btn4};
+                constexpr const char* names[] = {"Back", "Confirm", "Up", "Down"};
+                constexpr B logical[] = {B::Back, B::Confirm, B::Left, B::Right};
+                for (size_t i = 0; i < 4; ++i) {
+                  if (std::strcmp(physicalLabels[expected[i]], names[i]) != 0) fail("Menu label rotation mismatch");
+                  for (const bool pressed : {true, false}) {
+                    edge(expected[i], pressed);
+                    for (size_t j = 0; j < 4; ++j) {
+                      const bool actual = pressed ? input.wasPressed(logical[j]) : input.wasReleased(logical[j]);
+                      if (actual != (i == j)) fail("Menu action disagrees with its physical hint");
+                      ++checks;
+                    }
+                  }
+                }
+                const bool landscape =
+                    rotation == GfxRenderer::LandscapeClockwise || rotation == GfxRenderer::LandscapeCounterClockwise;
+                const bool horizontalSide = deviceUsesHorizontalSideButtonsForMenus(gpio);
+                if ((input.menuButton(B::Up) == B::Left) != (horizontalSide || landscape))
+                  fail("Front menu Up/Down roles changed on rotation");
+                const bool sideSwap = rotation == GfxRenderer::PortraitInverted ||
+                                      rotation == (horizontalSide ? GfxRenderer::LandscapeCounterClockwise
+                                                                  : GfxRenderer::LandscapeClockwise);
+                for (const B direction : {B::Up, B::Down}) {
+                  const bool physicalUp = (direction == B::Up) != sideSwap;
+                  edge(physicalUp ? HalGPIO::BTN_UP : HalGPIO::BTN_DOWN, true);
+                  if (!input.wasPressed(direction)) fail("Side menu press did not rotate");
+                  edge(physicalUp ? HalGPIO::BTN_UP : HalGPIO::BTN_DOWN, false);
+                  if (!input.wasReleased(direction)) fail("Side menu release did not rotate");
+                  edge(physicalUp ? HalGPIO::BTN_UP : HalGPIO::BTN_DOWN, true);
+                  input.suppressNextSideRelease(direction);
+                  edge(physicalUp ? HalGPIO::BTN_UP : HalGPIO::BTN_DOWN, false);
+                  if (input.wasReleased(direction)) fail("Rotated side-button release escaped suppression");
+                  checks += 2;
+                }
+                // Returning from a menu must restore the existing reader preference.
+                renderer.setOrientation(static_cast<GfxRenderer::Orientation>(rotation));
+                input.setMenuMode(false);
+                SETTINGS.orientation = rotation;
+                const bool readerSideSwap = reader && sideAware && rotation != GfxRenderer::Portrait;
+                edge(readerSideSwap ? HalGPIO::BTN_DOWN : HalGPIO::BTN_UP, true);
+                if (!input.wasPressed(B::Up)) fail("Reader side-button preference changed");
+                edge(readerSideSwap ? HalGPIO::BTN_DOWN : HalGPIO::BTN_UP, false);
+                if (!input.wasReleased(B::Up)) fail("Reader side-button release changed");
+                checks += 2;
+                const auto pageLabels = input.mapLabels("Back", "Confirm", "Previous", "Next");
+                const char* pagePhysical[] = {pageLabels.btn1, pageLabels.btn2, pageLabels.btn3, pageLabels.btn4};
+                uint8_t pageLeft = left;
+                if (reader && aware == C::FRONT_ORIENTATION_AWARE_ALL_BUTTONS &&
+                    rotation == GfxRenderer::PortraitInverted) {
+                  constexpr uint8_t inverted[] = {3, 2, 1, 0};
+                  pageLeft = inverted[left];
+                } else if (reader && aware != C::FRONT_ORIENTATION_AWARE_OFF &&
+                           (landscape || rotation == GfxRenderer::PortraitInverted)) {
+                  pageLeft = right;
+                }
+                if (std::strcmp(pagePhysical[pageLeft], "Previous") != 0) fail("Reader page-turn preference changed");
+                ++checks;
+              }
+            }
+          }
+        }
+      }
+    }
+    // Quick Actions is embedded in all three readers rather than pushed as an activity.
+    SETTINGS.frontButtonOrientationAware = C::FRONT_ORIENTATION_AWARE_OFF;
+    SETTINGS.readerFrontButtonsEnabled = false;
+    SETTINGS.sideButtonOrientationAware = false;
+    SETTINGS.frontButtonBack = HalGPIO::BTN_BACK;
+    SETTINGS.frontButtonConfirm = HalGPIO::BTN_CONFIRM;
+    SETTINGS.frontButtonLeft = HalGPIO::BTN_LEFT;
+    SETTINGS.frontButtonRight = HalGPIO::BTN_RIGHT;
+    SETTINGS.orientation = C::LANDSCAPE_CCW;
+    renderer.setOrientation(GfxRenderer::LandscapeCounterClockwise);
+    SETTINGS.quickActionSlots[0] = C::FORCE_REFRESH;
+    SETTINGS.quickActionSlots[1] = C::LIBRARY;
+    input.setReaderMode(true);
+    const auto popupCheck = [&](auto& reader) {
+      auto& popup = ReaderMenuOrientationSmokeTest::popup(reader);
+      input.setMenuMode(reader.usesMenuButtonOrientation());
+      if (input.isMenuMode()) fail("Reader unexpectedly uses menu mapping before popup");
+      if (!reader.handleShortcutAction(C::QUICK_ACTIONS)) fail("Cannot open reader Quick Actions");
+      input.setMenuMode(reader.usesMenuButtonOrientation());
+      if (!input.isMenuMode()) fail("Embedded reader popup did not request menu mapping");
+      popup.processRender(renderer, input);
+      const int initial = popup.simulatorSelectedIndex();
+      edge(HalGPIO::BTN_LEFT, true);
+      popup.handleInput(input, [] {});
+      edge(HalGPIO::BTN_LEFT, false);
+      const bool nextReleased = input.wasReleased(B::Right);
+      popup.handleInput(input, [] {});
+      if (popup.simulatorSelectedIndex() != initial + 1)
+        fail("Popup lower button did not move down (%d -> %d, mapped release=%d)", initial,
+             popup.simulatorSelectedIndex(), nextReleased);
+      edge(HalGPIO::BTN_RIGHT, true);
+      popup.handleInput(input, [] {});
+      edge(HalGPIO::BTN_RIGHT, false);
+      popup.handleInput(input, [] {});
+      if (popup.simulatorSelectedIndex() != initial) fail("Popup upper button did not move up");
+      const bool oppositeEdges = deviceUsesHorizontalSideButtonsForMenus(gpio);
+      const uint8_t bottom = oppositeEdges ? HalGPIO::BTN_UP : HalGPIO::BTN_DOWN;
+      const uint8_t top = oppositeEdges ? HalGPIO::BTN_DOWN : HalGPIO::BTN_UP;
+      for (const bool pressed : {true, false}) {
+        edge(bottom, pressed);
+        popup.handleInput(input, [] {});
+      }
+      if (popup.simulatorSelectedIndex() != initial + 1) fail("Popup bottom side button did not move down");
+      for (const bool pressed : {true, false}) {
+        edge(top, pressed);
+        popup.handleInput(input, [] {});
+      }
+      if (popup.simulatorSelectedIndex() != initial) fail("Popup top side button did not move up");
+      edge(HalGPIO::BTN_BACK, true);
+      popup.handleInput(input, [] {});
+      edge(HalGPIO::BTN_BACK, false);
+      popup.handleInput(input, [] {});
+      input.setMenuMode(reader.usesMenuButtonOrientation());
+      if (input.isMenuMode()) fail("Closing reader popup did not restore page mapping");
+      input.update();
+      checks += 6;
+    };
+    {
+      EpubReaderActivity reader(renderer, input, nullptr, {}, 0);
+      popupCheck(reader);
+    }
+    {
+      TxtReaderActivity reader(renderer, input, nullptr, 0);
+      popupCheck(reader);
+    }
+    {
+      XtcReaderActivity reader(renderer, input, nullptr, 0);
+      popupCheck(reader);
+    }
+    // Suggestions must ignore page-turn assignments, including swapped or disabled reader keys.
+    std::filesystem::create_directories("fs_/menu-end");
+    for (const char* name : {"a.epub", "b.epub", "c.epub"}) {
+      const auto path = std::filesystem::path("fs_/menu-end") / name;
+      FILE* file = std::fopen(path.c_str(), "wb");
+      if (!file) fail("Cannot create end-menu fixture");
+      std::fclose(file);
+    }
+    for (const auto orientation : {GfxRenderer::LandscapeClockwise, GfxRenderer::LandscapeCounterClockwise}) {
+      renderer.setOrientation(orientation);
+      SETTINGS.orientation = orientation;
+      input.setMenuMode(true);
+      const bool ccw = orientation == GfxRenderer::LandscapeCounterClockwise;
+      const bool oppositeEdges = deviceUsesHorizontalSideButtonsForMenus(gpio);
+      const bool swap = oppositeEdges ? ccw : !ccw;
+      const uint8_t bottom = swap ? HalGPIO::BTN_UP : HalGPIO::BTN_DOWN;
+      const uint8_t top = swap ? HalGPIO::BTN_DOWN : HalGPIO::BTN_UP;
+      for (const bool aware : {false, true}) {
+        SETTINGS.sideButtonOrientationAware = aware;
+        for (const auto actions : {std::pair{C::PREVIOUS_PAGE, C::PAGE_TURN}, std::pair{C::PAGE_TURN, C::PREVIOUS_PAGE},
+                                   std::pair{C::IGNORE, C::IGNORE}, std::pair{C::LIBRARY, C::FORCE_REFRESH}}) {
+          SETTINGS.sideButtonUpShort = actions.first;
+          SETTINGS.sideButtonDownShort = actions.second;
+          EndOfBookOptions suggestions(renderer);
+          suggestions.loadOnce("/menu-end/a.epub");
+          if (!suggestions.menuActive()) fail("End-menu fixture has no suggestions");
+          suggestions.render(renderer, input);
+          const auto tap = [&](const uint8_t button, std::string* path = nullptr) {
+            edge(button, true);
+            suggestions.handleMenuInput(input, input.wasReleased(MappedInputManager::Button::Confirm), path);
+            edge(button, false);
+            return suggestions.handleMenuInput(input, input.wasReleased(MappedInputManager::Button::Confirm), path);
+          };
+          if (tap(bottom) != EndOfBookOptions::Action::Redraw) fail("Bottom side key did not move suggestions");
+          std::string selected;
+          if (tap(SETTINGS.frontButtonConfirm, &selected) != EndOfBookOptions::Action::OpenBook ||
+              selected != "/menu-end/c.epub")
+            fail("Bottom side key did not select the next suggestion");
+          if (tap(top) != EndOfBookOptions::Action::Redraw) fail("Top side key did not move suggestions");
+          if (tap(SETTINGS.frontButtonConfirm, &selected) != EndOfBookOptions::Action::OpenBook ||
+              selected != "/menu-end/b.epub")
+            fail("Top side key did not select the previous suggestion");
+          checks += 4;
+        }
+      }
+    }
+    SETTINGS.fromJson(original.as<JsonVariantConst>());
+    input.setReaderMode(false);
+    input.setMenuMode(true);
+    SETTINGS.frontButtonOrientationAware = C::FRONT_ORIENTATION_AWARE_OFF;
+    for (const auto mode : {C::MENU_NAV_CLASSIC, C::MENU_NAV_DIRECTIONAL}) {
+      SETTINGS.menuNavigation = mode;
+      for (const auto orientation : {GfxRenderer::LandscapeClockwise, GfxRenderer::LandscapeCounterClockwise}) {
+        renderer.setOrientation(orientation);
+        SETTINGS.orientation = orientation;
+        input.setMenuMode(true);
+        SettingsActivity menu(renderer, input);
+        menu.onEnter();
+        menu.render(std::move(lock));
+        const auto tapPhysical = [&](const uint8_t physical) {
+          edge(physical, true);
+          menu.loop();
+          edge(physical, false);
+          menu.loop();
+        };
+        const bool oppositeEdges = deviceUsesHorizontalSideButtonsForMenus(gpio);
+        const bool ccw = orientation == GfxRenderer::LandscapeCounterClockwise;
+        const uint8_t frontNext = ccw ? SETTINGS.frontButtonLeft : SETTINGS.frontButtonRight;
+        const uint8_t frontPrevious = ccw ? SETTINGS.frontButtonRight : SETTINGS.frontButtonLeft;
+        const int category = menu.simulatorCategoryIndex();
+        tapPhysical(frontNext);
+        tapPhysical(frontNext);
+        if (menu.simulatorSelectedIndex() != 2 || menu.simulatorCategoryIndex() != category)
+          fail("Front Down changed tabs instead of moving rows");
+        tapPhysical(frontPrevious);
+        if (menu.simulatorSelectedIndex() != 1 || menu.simulatorCategoryIndex() != category)
+          fail("Front Up changed tabs instead of moving rows");
+        if (oppositeEdges) {
+          if (input.menuButton(B::Up) != B::Left) fail("Front hints must remain Up/Down in landscape");
+          const uint8_t bottom = ccw ? HalGPIO::BTN_UP : HalGPIO::BTN_DOWN;
+          const uint8_t top = ccw ? HalGPIO::BTN_DOWN : HalGPIO::BTN_UP;
+          tapPhysical(bottom);
+          if (mode == C::MENU_NAV_DIRECTIONAL) {
+            if (menu.simulatorCategoryIndex() == category) fail("Bottom side button did not advance Settings tabs");
+          } else if (menu.simulatorSelectedIndex() != 2 || menu.simulatorCategoryIndex() != category) {
+            fail("Classic side tap did not move down a row");
+          }
+          tapPhysical(top);
+          if (menu.simulatorSelectedIndex() != 1 || menu.simulatorCategoryIndex() != category)
+            fail("Top side button did not restore Settings selection");
+          gpio.beginFrame();
+          input.update();
+          input.simulatorInjectPress(B::Down);
+          menu.loop();
+          input.simulatorClearInputFrame();
+          delay(510);
+          menu.loop();
+          const int heldCategory = menu.simulatorCategoryIndex();
+          if (heldCategory == category) fail("Held side button did not advance Settings tabs");
+          input.simulatorInjectRelease(B::Down);
+          menu.loop();
+          input.simulatorClearInputFrame();
+          if (menu.simulatorCategoryIndex() != heldCategory) fail("Side hold release changed an extra tab");
+          tapPhysical(top);
+          if (mode == C::MENU_NAV_DIRECTIONAL && menu.simulatorCategoryIndex() != category)
+            fail("Previous side key did not restore Settings tab after hold");
+          checks += 5;
+        }
+        checks += 2;
+        menu.render(std::move(lock));
+        captureStatusBarScreen((std::string("menu-") + (mode == C::MENU_NAV_CLASSIC ? "classic-" : "directional-") +
+                                (orientation == GfxRenderer::LandscapeClockwise ? "cw" : "ccw"))
+                                   .c_str());
+        menu.onExit();
+        renderer.setOrientation(orientation);
+        input.setMenuMode(true);
+        EpubReaderDrawerActivity drawer(renderer, input, {}, nullptr, 0.0f, 0, 0, false, false, false, false, false,
+                                        false, false, false, true, true, 0, 0, 5, false);
+        drawer.onEnter();
+        drawer.render(std::move(lock));
+        const auto tapDrawer = [&](const uint8_t physical) {
+          edge(physical, true);
+          drawer.loop();
+          edge(physical, false);
+          drawer.loop();
+        };
+        const auto initialTab = drawer.simulatorState().tab;
+#if CROSSINK_APP_CAP_TOUCH
+        if (input.hasTouchHardware()) {
+          tapDrawer(SETTINGS.frontButtonConfirm);
+          if (drawer.simulatorState().tab != initialTab || drawer.simulatorState().pane != ReaderDrawerPane::ReaderFont)
+            fail("Confirm did not activate the selected touch drawer row");
+          const auto nextTab = adjacentReaderDrawerTab(initialTab, true);
+          const int tabX = (static_cast<int>(nextTab) * 2 + 1) * renderer.getScreenWidth() /
+                           (2 * static_cast<int>(READER_DRAWER_TAB_COUNT));
+          const int tabY = renderer.getScreenHeight() - 28;
+          input.simulatorInjectTouchDown(tabX, tabY);
+          drawer.loop();
+          input.simulatorClearInputFrame();
+          input.simulatorInjectTouchRelease(tabX, tabY);
+          drawer.loop();
+          input.simulatorClearInputFrame();
+          if (drawer.simulatorState().tab != nextTab) fail("Touch could not navigate reader tabs");
+        } else {
+#endif
+          tapDrawer(SETTINGS.frontButtonConfirm);
+          if (drawer.simulatorState().tab == initialTab) fail("Confirm can no longer navigate reader tabs");
+#if CROSSINK_APP_CAP_TOUCH
+        }
+#endif
+        const auto tab = drawer.simulatorState().tab;
+        if (input.hasTouchHardware()) {
+          tapDrawer(frontNext);
+        } else {
+          tapDrawer(frontNext);  // Focus the first row from the tab band.
+          tapDrawer(frontNext);
+        }
+        if (drawer.simulatorState().selectedIndex != 1 || drawer.simulatorState().tab != tab)
+          fail("Reader front Down changed tabs instead of moving rows");
+        tapDrawer(frontPrevious);
+        if (drawer.simulatorState().selectedIndex != 0 || drawer.simulatorState().tab != tab)
+          fail("Reader front Up changed tabs instead of moving rows");
+        if (oppositeEdges) {
+          tapDrawer(ccw ? HalGPIO::BTN_UP : HalGPIO::BTN_DOWN);
+          if (mode == C::MENU_NAV_DIRECTIONAL) {
+            if (drawer.simulatorState().tab != adjacentReaderDrawerTab(tab, true))
+              fail("Reader bottom side button did not advance tabs");
+          } else if (drawer.simulatorState().selectedIndex != 1 || drawer.simulatorState().tab != tab) {
+            fail("Classic reader side tap did not move down a row");
+          }
+          tapDrawer(ccw ? HalGPIO::BTN_DOWN : HalGPIO::BTN_UP);
+          if (drawer.simulatorState().selectedIndex != 0 || drawer.simulatorState().tab != tab)
+            fail("Reader top side button did not restore selection");
+          if (mode == C::MENU_NAV_DIRECTIONAL) {
+            gpio.beginFrame();
+            input.update();
+            input.simulatorInjectPress(B::Down);
+            drawer.loop();
+            input.simulatorClearInputFrame();
+            delay(510);
+            drawer.loop();
+            const auto heldTab = drawer.simulatorState().tab;
+            if (heldTab != adjacentReaderDrawerTab(tab, true)) fail("Held reader side button did not advance tabs");
+            input.simulatorInjectRelease(B::Down);
+            drawer.loop();
+            input.simulatorClearInputFrame();
+            if (drawer.simulatorState().tab != heldTab) fail("Reader side hold release changed an extra tab");
+            tapDrawer(ccw ? HalGPIO::BTN_DOWN : HalGPIO::BTN_UP);
+            if (drawer.simulatorState().tab != tab) fail("Reader previous side key did not restore tab after hold");
+            checks += 3;
+          }
+          checks += 2;
+        }
+        checks += 3;
+        drawer.render(std::move(lock));
+        captureStatusBarScreen((std::string("reader-menu-") +
+                                (mode == C::MENU_NAV_CLASSIC ? "classic-" : "directional-") + (ccw ? "ccw" : "cw"))
+                                   .c_str());
+        drawer.onExit();
+      }
+    }
+    // Slider value direction is independent of menu row direction and reader preferences.
+    SETTINGS.fromJson(original.as<JsonVariantConst>());
+    SETTINGS.frontButtonBack = HalGPIO::BTN_BACK;
+    SETTINGS.frontButtonConfirm = HalGPIO::BTN_CONFIRM;
+    SETTINGS.frontButtonLeft = HalGPIO::BTN_LEFT;
+    SETTINGS.frontButtonRight = HalGPIO::BTN_RIGHT;
+    SETTINGS.readerFrontButtonsEnabled = false;
+    for (const auto orientation : {GfxRenderer::Portrait, GfxRenderer::LandscapeClockwise,
+                                   GfxRenderer::PortraitInverted, GfxRenderer::LandscapeCounterClockwise}) {
+      renderer.setOrientation(orientation);
+      const bool oppositeEdges = deviceUsesHorizontalSideButtonsForMenus(gpio);
+      const bool upIncreases =
+          oppositeEdges
+              ? (orientation == GfxRenderer::LandscapeClockwise || orientation == GfxRenderer::PortraitInverted)
+              : (orientation == GfxRenderer::Portrait || orientation == GfxRenderer::LandscapeClockwise);
+      const uint8_t increase = upIncreases ? HalGPIO::BTN_UP : HalGPIO::BTN_DOWN;
+      const uint8_t decrease = upIncreases ? HalGPIO::BTN_DOWN : HalGPIO::BTN_UP;
+      for (const bool aware : {false, true}) {
+        SETTINGS.sideButtonOrientationAware = aware;
+        SETTINGS.frontButtonOrientationAware =
+            aware ? C::FRONT_ORIENTATION_AWARE_ALL_BUTTONS : C::FRONT_ORIENTATION_AWARE_OFF;
+        SETTINGS.orientation = (orientation + 1) % 4;  // The menu's actual orientation owns slider input.
+        input.setMenuMode(true);
+        const auto tap = [&](auto& slider, const uint8_t physical) {
+          edge(physical, true);
+          slider.loop();
+          edge(physical, false);
+          slider.loop();
+        };
+        const auto checkDirections = [&](auto& slider, const bool checkHold = false) {
+          const int before = SliderOrientationSmokeTest::value(slider);
+          tap(slider, increase);
+          const int raised = SliderOrientationSmokeTest::value(slider);
+          if (raised <= before) fail("Upper/right slider button did not increase (orientation=%d)", orientation);
+          tap(slider, decrease);
+          if (SliderOrientationSmokeTest::value(slider) >= raised)
+            fail("Lower/left slider button did not decrease (orientation=%d)", orientation);
+          checks += 2;
+          if (checkHold) {
+            // SDL-pushed edges do not update SDL's held-key state; use the simulator hold API.
+            gpio.beginFrame();
+            input.update();
+            const auto button = input.sliderIncreaseButton();
+            input.simulatorInjectPress(button);
+            slider.loop();
+            input.simulatorClearInputFrame();
+            const int pressedValue = SliderOrientationSmokeTest::value(slider);
+            delay(510);
+            slider.loop();
+            const int heldValue = SliderOrientationSmokeTest::value(slider);
+            if (heldValue <= pressedValue) fail("Held upper slider button did not repeat upward");
+            input.simulatorInjectRelease(button);
+            slider.loop();
+            input.simulatorClearInputFrame();
+            if (SliderOrientationSmokeTest::value(slider) != heldValue) fail("Slider hold release added a step");
+            checks += 2;
+          }
+        };
+        input.setReaderMode(false);
+        IntervalSelectionActivity interval(renderer, input, "SliderOrientation", StrId::STR_LINE_SPACING, 100, 50, 200,
+                                           1, 5);
+        interval.onEnter();
+        // Theme hint drawing temporarily switches the renderer to portrait.
+        renderer.setOrientation(GfxRenderer::Portrait);
+        checkDirections(interval, true);
+        renderer.setOrientation(orientation);
+        interval.render(std::move(lock));
+        if (!aware) captureStatusBarScreen(("slider-settings-" + std::to_string(orientation)).c_str());
+        interval.onExit();
+        // Touch percent selection uses a keypad, and touch reader sliders route their own UI events.
+        if (input.hasTouchHardware()) continue;
+        const auto checkCharacterFrontKeys = [&](auto& picker) {
+          const bool cw = orientation == GfxRenderer::LandscapeClockwise;
+          const bool ccw = orientation == GfxRenderer::LandscapeCounterClockwise;
+          const auto assignedLeft = SETTINGS.frontButtonLeft;
+          const auto assignedRight = SETTINGS.frontButtonRight;
+          const bool plusIsAssignedLeft = (cw && assignedLeft < assignedRight) ||
+                                          (ccw && assignedLeft > assignedRight) ||
+                                          orientation == GfxRenderer::PortraitInverted;
+          const auto plus = plusIsAssignedLeft ? assignedLeft : assignedRight;
+          const auto minus = plusIsAssignedLeft ? assignedRight : assignedLeft;
+          const int before = SliderOrientationSmokeTest::value(picker);
+          tap(picker, plus);
+          if (SliderOrientationSmokeTest::value(picker) != before + 1) {
+            fail("Upper character spacing front key did not increase by one (orientation=%d)", orientation);
+          }
+          tap(picker, minus);
+          if (SliderOrientationSmokeTest::value(picker) != before) {
+            fail("Lower character spacing front key did not decrease by one (orientation=%d)", orientation);
+          }
+          checks += 2;
+        };
+        IntervalSelectionActivity characterSpacing(renderer, input, "CharacterSpacingOrientation",
+                                                   StrId::STR_CHARACTER_SPACING, 5, 0, 10, 1, 1);
+        characterSpacing.onEnter();
+        checkCharacterFrontKeys(characterSpacing);
+        if (orientation == GfxRenderer::LandscapeClockwise || orientation == GfxRenderer::LandscapeCounterClockwise) {
+          std::swap(SETTINGS.frontButtonLeft, SETTINGS.frontButtonRight);
+          checkCharacterFrontKeys(characterSpacing);
+          std::swap(SETTINGS.frontButtonLeft, SETTINGS.frontButtonRight);
+        }
+        if (!aware) {
+          characterSpacing.render(std::move(lock));
+          captureStatusBarScreen(("slider-character-settings-" + std::to_string(orientation)).c_str());
+        }
+        characterSpacing.onExit();
+        input.setReaderMode(true);
+        EpubReaderPercentSelectionActivity percentSlider(renderer, input, 50.0f);
+        percentSlider.onEnter();
+        checkDirections(percentSlider);
+        if (!aware) {
+          percentSlider.render(std::move(lock));
+          captureStatusBarScreen(("slider-percent-" + std::to_string(orientation)).c_str());
+          SliderOrientationSmokeTest::enterKeypad(percentSlider);
+          percentSlider.render(std::move(lock));
+          captureStatusBarScreen(("keypad-percent-" + std::to_string(orientation)).c_str());
+        }
+        percentSlider.onExit();
+        EpubReaderPercentSelectionActivity stableSlider(renderer, input, uint32_t{50}, uint32_t{100});
+        stableSlider.onEnter();
+        checkDirections(stableSlider);
+        if (!aware) {
+          const bool swapFront =
+              orientation == GfxRenderer::PortraitInverted || orientation == GfxRenderer::LandscapeCounterClockwise;
+          const uint8_t frontDecrease = swapFront ? SETTINGS.frontButtonRight : SETTINGS.frontButtonLeft;
+          const uint8_t frontIncrease = swapFront ? SETTINGS.frontButtonLeft : SETTINGS.frontButtonRight;
+          const int stableBefore = SliderOrientationSmokeTest::value(stableSlider);
+          tap(stableSlider, frontDecrease);
+          if (SliderOrientationSmokeTest::value(stableSlider) != stableBefore - 1)
+            fail("Stable page front Left did not decrease by one page");
+          tap(stableSlider, frontIncrease);
+          if (SliderOrientationSmokeTest::value(stableSlider) != stableBefore)
+            fail("Stable page front Right did not increase by one page");
+          checks += 2;
+          stableSlider.render(std::move(lock));
+          captureStatusBarScreen(("slider-stable-page-" + std::to_string(orientation)).c_str());
+          SliderOrientationSmokeTest::enterKeypad(stableSlider);
+          stableSlider.render(std::move(lock));
+          captureStatusBarScreen(("keypad-stable-page-" + std::to_string(orientation)).c_str());
+        }
+        stableSlider.onExit();
+        EpubReaderDrawerActivity drawer(renderer, input, {}, nullptr, 50.0f, 0, 0, false, false, false, false, false,
+                                        false, false, false, true, true, 0, 0, 30, false);
+        drawer.onEnter();
+        for (const auto pane :
+             {ReaderDrawerPane::Spacing, ReaderDrawerPane::Margins, ReaderDrawerPane::CharacterSpacing,
+              ReaderDrawerPane::AutoPageTurn, ReaderDrawerPane::Percent}) {
+          for (const uint8_t focus : {0, 1}) {
+            if (focus && pane != ReaderDrawerPane::Spacing && pane != ReaderDrawerPane::Margins) continue;
+            SliderOrientationSmokeTest::open(drawer, pane, focus);
+            if (focus == 0 && (pane == ReaderDrawerPane::Spacing || pane == ReaderDrawerPane::Margins)) {
+              const bool swap = orientation == GfxRenderer::PortraitInverted ||
+                                orientation == (oppositeEdges ? GfxRenderer::LandscapeCounterClockwise
+                                                              : GfxRenderer::LandscapeClockwise);
+              tap(drawer, swap ? HalGPIO::BTN_UP : HalGPIO::BTN_DOWN);
+              if (SliderOrientationSmokeTest::focus(drawer) != 1) fail("Slider row selection lost its Down control");
+              tap(drawer, swap ? HalGPIO::BTN_DOWN : HalGPIO::BTN_UP);
+              if (SliderOrientationSmokeTest::focus(drawer) != 0) fail("Slider row selection lost its Up control");
+              checks += 2;
+            }
+            if (pane != ReaderDrawerPane::Percent && pane != ReaderDrawerPane::AutoPageTurn)
+              tap(drawer, SETTINGS.frontButtonConfirm);  // Enter value editing through the real loop.
+            checkDirections(drawer, pane == ReaderDrawerPane::Spacing && focus == 0);
+            if (pane == ReaderDrawerPane::CharacterSpacing) {
+              checkCharacterFrontKeys(drawer);
+              if (!aware) {
+                drawer.render(std::move(lock));
+                captureStatusBarScreen(("slider-character-reader-" + std::to_string(orientation)).c_str());
+              }
+            }
+            if (!aware && pane == ReaderDrawerPane::Spacing && focus == 0) {
+              drawer.render(std::move(lock));
+              captureStatusBarScreen(("slider-reader-line-height-" + std::to_string(orientation)).c_str());
+            }
+          }
+        }
+        drawer.onExit();
+      }
+    }
+    SETTINGS.fromJson(original.as<JsonVariantConst>());
+    renderer.setOrientation(savedOrientation);
+    ButtonNavigator::setMappedInputManager(mappedInputManager);
+    gpio.beginFrame();
+    LOG_INF("SMOKE", "Verified %s side-button layout in menus and embedded reader popups",
+            deviceUsesHorizontalSideButtonsForMenus(gpio) ? "opposite-edge" : "stacked");
+    LOG_INF("SMOKE", "Menu orientation labels/actions and reader preferences passed (%u checks)",
+            static_cast<unsigned>(checks));
+  }
+
   static void verifyRotateShortcutPickers() {
     JsonDocument original;
     SETTINGS.toJson(original);
     SETTINGS.menuNavigation = CrossPointSettings::MENU_NAV_DIRECTIONAL;
+    {
+      std::fill(std::begin(SETTINGS.quickActionSlots), std::end(SETTINGS.quickActionSlots), CrossPointSettings::IGNORE);
+      RenderLock lock;
+      QuickActionsActivity editor(renderer, mappedInputManager);
+      editor.onEnter();
+      const auto press = [&](MappedInputManager::Button button) {
+        mappedInputManager.simulatorInjectPress(button);
+        editor.loop();
+        mappedInputManager.simulatorClearInputFrame();
+        mappedInputManager.simulatorInjectRelease(button);
+        editor.loop();
+        mappedInputManager.simulatorClearInputFrame();
+        mappedInputManager.update();
+      };
+      const auto down = mappedInputManager.menuButton(MappedInputManager::Button::Down);
+      press(down);
+      press(MappedInputManager::Button::Confirm);
+      bool found = false;
+      for (const auto action : QuickActions::shortcutActionOrder) {
+        if (!QuickActions::isQuickActionSlotActionAvailable(action)) continue;
+        if (action == CrossPointSettings::ROTATE_FLIP) {
+          found = true;
+          break;
+        }
+        press(down);
+      }
+      if (!found) fail("Rotate Page 180 missing from Quick Action slots");
+      editor.render(std::move(lock));
+      captureStatusBarScreen("rotate-quick-action-picker");
+      press(MappedInputManager::Button::Confirm);
+      editor.render(std::move(lock));
+      captureStatusBarScreen("rotate-quick-action-assigned");
+      // The overview starts on Shortcut; move past all five slots to Save.
+      for (int i = 0; i < 6; ++i) press(down);
+      press(MappedInputManager::Button::Confirm);
+      editor.onExit();
+      if (SETTINGS.quickActionSlots[0] != CrossPointSettings::ROTATE_FLIP)
+        fail("Quick Action picker did not save Rotate Page 180");
+      JsonDocument saved;
+      SETTINGS.toJson(saved);
+      SETTINGS.quickActionSlots[0] = CrossPointSettings::IGNORE;
+      SETTINGS.fromJson(saved.as<JsonVariantConst>());
+      if (SETTINGS.quickActionSlots[0] != CrossPointSettings::ROTATE_FLIP)
+        fail("Rotate Page 180 Quick Action did not survive reload");
+    }
     const auto all = getSettingsList();
     const auto controls = buildControlsSettingsParentList(all);
     const auto verify = [&](const SettingInfo& setting, const uint8_t raw) {
@@ -1532,17 +5260,17 @@ class SimulatorSmokeTest {
       for (size_t row = 0; row < rows.size(); ++row) {
         const auto& setting = rows[row];
         const auto trigger = QuickActions::triggerForSetting(setting.valuePtr);
-        if (trigger == QuickActions::Trigger::None && !settingKeyIs(setting, "longPressButtonBehavior")) continue;
+        if (trigger == QuickActions::Trigger::None) continue;
         const bool chord = trigger == QuickActions::Trigger::PowerUp || trigger == QuickActions::Trigger::UpDown;
         const bool longPress = trigger == QuickActions::Trigger::LongBack || trigger == QuickActions::Trigger::LongMenu;
         const bool side =
             trigger == QuickActions::Trigger::SideUpShort || trigger == QuickActions::Trigger::SideUpLong ||
-            trigger == QuickActions::Trigger::SideDownShort || trigger == QuickActions::Trigger::SideDownLong;
-        const uint8_t raw = settingKeyIs(setting, "longPressButtonBehavior") ? CrossPointSettings::ORIENTATION_FLIP
-                            : chord                                          ? CrossPointSettings::CHORD_ROTATE_FLIP
-                            : longPress                                      ? CrossPointSettings::LONG_MENU_ROTATE_FLIP
-                            : side                                           ? CrossPointSettings::SIDE_ROTATE_FLIP
-                                                                             : CrossPointSettings::ROTATE_FLIP;
+            trigger == QuickActions::Trigger::SideDownShort || trigger == QuickActions::Trigger::SideDownLong ||
+            trigger == QuickActions::Trigger::FrontLeftLong || trigger == QuickActions::Trigger::FrontRightLong;
+        const uint8_t raw = chord       ? CrossPointSettings::CHORD_ROTATE_FLIP
+                            : longPress ? CrossPointSettings::LONG_MENU_ROTATE_FLIP
+                            : side      ? CrossPointSettings::SIDE_ROTATE_FLIP
+                                        : CrossPointSettings::ROTATE_FLIP;
         verify(setting, raw);
         const auto index =
             std::find(setting.enumRawValues.begin(), setting.enumRawValues.end(), raw) - setting.enumRawValues.begin();
@@ -1587,6 +5315,12 @@ class SimulatorSmokeTest {
       else
         reader = std::make_unique<EpubReaderActivity>(renderer, mappedInputManager, nullptr,
                                                       EpubReaderActivity::BookReaderSettingsData{}, 0);
+      if (!reader->handleShortcutAction(CrossPointSettings::QUICK_ACTIONS) || !reader->blocksGlobalInput())
+        fail("Reader filtered out the configured Rotate Page 180 Quick Action");
+      mappedInputManager.simulatorInjectRelease(MappedInputManager::Button::Back);
+      reader->loop();
+      mappedInputManager.simulatorClearInputFrame();
+      if (reader->blocksGlobalInput()) fail("Could not dismiss Rotate Page 180 Quick Action popup");
       for (uint8_t orientation = 0; orientation < CrossPointSettings::ORIENTATION_COUNT; ++orientation) {
         SETTINGS.orientation = orientation;
         ReaderUtils::applyOrientation(renderer, orientation);
@@ -1604,6 +5338,659 @@ class SimulatorSmokeTest {
     SETTINGS.fromJson(original.as<JsonVariantConst>());
     ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
     LOG_INF("SMOKE", "Simulator smoke test passed: Rotate Page 180 shortcut pickers and EPUB/TXT handlers");
+  }
+
+  static void verifyChargePreparation() {
+    const std::string path = std::getenv("CROSSINK_SIMULATOR_SMOKE_BOOK");
+    const std::string leaf = "/books/Author/Series";
+    const std::string sibling = "/books/Second Author/Other.epub";
+    const std::string hidden = "/books/.hidden/Skip.epub";
+    std::filesystem::create_directories("fs_" + leaf);
+    std::filesystem::create_directories("fs_/books/Second Author");
+    std::filesystem::create_directories("fs_/books/.hidden");
+    std::string deep = "/books";
+    for (int i = 0; i < 16; ++i) deep += "/deep";
+    std::filesystem::create_directories("fs_" + deep);
+    deep += "/Skip.epub";
+    std::filesystem::copy_file("fs_" + path, "fs_" + deep);
+    std::vector<std::string> expectedBooks{path, sibling};
+    for (int i = 1; i <= 4; ++i) {
+      expectedBooks.push_back(leaf + "/Book " + std::to_string(i) + ".EPUB");
+    }
+    for (size_t i = 1; i < expectedBooks.size(); ++i) {
+      std::filesystem::copy_file("fs_" + path, "fs_" + expectedBooks[i]);
+    }
+    std::filesystem::copy_file("fs_" + path, "fs_" + hidden);
+
+    SETTINGS.menuNavigation = CrossPointSettings::MENU_NAV_DIRECTIONAL;
+    APP_STATE.chargePreparationFolder = leaf;
+    activityManager.replaceActivity(std::make_unique<SettingsActivity>(renderer, mappedInputManager));
+    activityManager.loop();
+    const auto tap = [&](MappedInputManager::Button button) {
+      mappedInputManager.simulatorInjectPress(button);
+      activityManager.loop();
+      mappedInputManager.simulatorClearInputFrame();
+      mappedInputManager.simulatorInjectRelease(button);
+      activityManager.loop();
+      mappedInputManager.simulatorClearInputFrame();
+    };
+    const auto capture = [&](const char* name) {
+      RenderLock lock;
+      activityManager.simulatorCurrentActivity()->render(std::move(lock));
+      captureStatusBarScreen(name);
+    };
+    const auto openOptions = [&] {
+      const auto system = buildSystemSettingsParentList(getSettingsList());
+      const auto row = std::find_if(system.begin(), system.end(), [](const SettingInfo& info) {
+        return info.action == SettingAction::PrepareBooksCharging;
+      });
+      if (row == system.end()) fail("Missing charging preparation setting");
+      for (size_t i = 0; i <= static_cast<size_t>(row - system.begin()); ++i)
+        tap(mappedInputManager.menuButton(MappedInputManager::Button::Down));
+      capture("charging-system");
+      tap(MappedInputManager::Button::Confirm);
+      const auto* editor = dynamic_cast<SettingsActivity*>(activityManager.simulatorCurrentActivity());
+      if (!editor || !editor->simulatorOptionPopupActive()) fail("Charging folder options did not open");
+      capture("charging-options");
+      tap(MappedInputManager::Button::Confirm);
+    };
+    for (int i = 0; i < 3; ++i) tap(MappedInputManager::Button::Confirm);
+    openOptions();
+    const auto* picker = dynamic_cast<FileBrowserActivity*>(activityManager.simulatorCurrentActivity());
+    if (!picker || picker->simulatorFolderPath() != leaf) fail("Could not open EPUB-only folder");
+    capture("charging-book-only-folder");
+    tap(MappedInputManager::Button::Right);
+    if (APP_STATE.chargePreparationFolder != leaf || !activityManager.isCurrentActivityNamed("Settings"))
+      fail("Could not select EPUB-only folder");
+    tap(MappedInputManager::Button::Confirm);
+    tap(MappedInputManager::Button::Confirm);
+    tap(MappedInputManager::Button::Back);
+    tap(MappedInputManager::Button::Back);
+    tap(MappedInputManager::Button::Right);
+    if (APP_STATE.chargePreparationFolder != "/books") fail("Could not select parent Books folder");
+    APP_STATE.chargePreparationFolder.clear();
+    if (!APP_STATE.loadFromFile() || APP_STATE.chargePreparationFolder != "/books") fail("Charging folder lost");
+    Epub book(path, "/.crosspoint");
+    const std::string cache = book.getCachePath();
+    SETTINGS.sleepScreen = CrossPointSettings::BLANK;
+    const std::string previousBook = APP_STATE.openEpubPath;
+    const auto chargeWhileAsleep = [](SleepTrigger trigger = SleepTrigger::PowerButton) {
+      ChargingBookPreparation preparation;
+      const bool monochrome = activityManager.goToSleep({.trigger = trigger}, &preparation);
+      return std::pair{monochrome, preparation.pollWake()};
+    };
+    if (std::getenv("CROSSINK_SIMULATOR_SMOKE_CHARGE_PREPARATION_SMALL_STACK")) {
+      const auto [monochrome, woke] = chargeWhileAsleep();
+      if (!monochrome || woke || Storage.exists(cache.c_str()))
+        fail("Small render stack ran charging preparation or failed to sleep normally");
+      LOG_INF("SMOKE", "Simulator smoke test passed: charging skips the small render stack");
+      return;
+    }
+    const std::string priority = "/priority.epub";
+    std::filesystem::copy_file("fs_" + path, "fs_" + priority);
+    const std::string olderRecent = "/older-recent.epub";
+    const std::string newerRecent = "/newer-recent.epub";
+    for (const auto& recent : {olderRecent, newerRecent}) std::filesystem::copy_file("fs_" + path, "fs_" + recent);
+    // The active book is not the newest entry. One recent is also inside Books
+    // and must not be prepared again when the folder walker finds it.
+    RECENT_BOOKS.addOrUpdateBook(priority, "Current", "", "");
+    RECENT_BOOKS.addOrUpdateBook(olderRecent, "Older", "", "");
+    RECENT_BOOKS.addOrUpdateBook(sibling, "In folder", "", "");
+    RECENT_BOOKS.addOrUpdateBook(newerRecent, "Newer", "", "");
+    const std::string missingRecent = "/missing-recent.epub";
+    RECENT_BOOKS.addOrUpdateBook(missingRecent, "Missing", "", "");
+    APP_STATE.openEpubPath = priority;
+    const auto [cablePainted, cableWoke] = chargeWhileAsleep(SleepTrigger::CableBoot);
+    if (cablePainted || cableWoke) fail("Charging cable boot replaced its retained sleep screen");
+    const Epub priorityBook(priority, "/.crosspoint");
+    const auto priorityChapter = priorityBook.getCachePath() + "/layout/0/0.bin";
+    if (!Storage.exists(priorityChapter.c_str())) fail("Charging session skipped the open EPUB outside the folder");
+    const auto priorityStamp = std::filesystem::last_write_time("fs_" + priorityChapter);
+    const auto firstChapterStamp = [&](const std::string& recent) {
+      const auto chapter = Epub::cachePathForFilePath(recent, "/.crosspoint") + "/layout/0/0.bin";
+      if (!Storage.exists(chapter.c_str())) fail("Charging did not prepare %s", recent.c_str());
+      return std::filesystem::last_write_time("fs_" + chapter);
+    };
+    const auto newerStamp = firstChapterStamp(newerRecent);
+    const auto inFolderStamp = firstChapterStamp(sibling);
+    const auto olderStamp = firstChapterStamp(olderRecent);
+    if (!(priorityStamp < newerStamp && newerStamp < inFolderStamp && inFolderStamp < olderStamp &&
+          olderStamp < firstChapterStamp(expectedBooks.back())))
+      fail("Charging did not prepare current, recents newest first, then the selected folder");
+    if (Storage.exists(Epub::cachePathForFilePath(missingRecent, "/.crosspoint").c_str()))
+      fail("Charging created a cache for a missing recent EPUB");
+    for (const auto& recent : {priority, olderRecent, newerRecent, sibling, missingRecent})
+      RECENT_BOOKS.removeByPath(recent);
+    if (APP_STATE.openEpubPath != priority) fail("Charging session changed the current book");
+
+    // An open book and a book found by the folder walker can both have a
+    // saved finish flag even if they've never had a layout prepared.
+    const std::string finishedPriority = "/finished-open.epub";
+    const std::string finishedRecent = "/finished-recent.epub";
+    const std::string fallbackPriority = "/unfinished-recent.epub";
+    const std::string finishedInFolder = leaf + "/Finished.epub";
+    const auto saveCompletion = [&](const std::string& bookPath, bool isCompleted, bool legacy = false) {
+      const auto cachePath = legacy ? "/.crosspoint/epub_" + std::to_string(Epub::legacyCachePathHash(bookPath))
+                                    : Epub::cachePathForFilePath(bookPath, "/.crosspoint");
+      BookReadingStats stats{};
+      stats.isCompleted = isCompleted;
+      if (!Storage.ensureDirectoryExists(cachePath.c_str()) || !stats.save(cachePath))
+        fail("Could not seed completion for %s", bookPath.c_str());
+      return cachePath;
+    };
+    for (const auto& extra : {finishedPriority, finishedRecent, fallbackPriority, finishedInFolder})
+      std::filesystem::copy_file("fs_" + path, "fs_" + extra);
+    const auto finishedPriorityCache = saveCompletion(finishedPriority, true);
+    const auto finishedRecentCache = saveCompletion(finishedRecent, true);
+    const auto finishedFolderCache = saveCompletion(finishedInFolder, true, true);
+    RECENT_BOOKS.addOrUpdateBook(fallbackPriority, "Unfinished recent", "", "");
+    RECENT_BOOKS.addOrUpdateBook(finishedRecent, "Finished recent", "", "");
+    APP_STATE.openEpubPath = finishedPriority;
+    chargeWhileAsleep(SleepTrigger::CableBoot);
+    const auto fallbackChapter = Epub::cachePathForFilePath(fallbackPriority, "/.crosspoint") + "/layout/0/0.bin";
+    if (!Storage.exists(fallbackChapter.c_str())) fail("Charging did not prioritize an unfinished recent EPUB");
+    for (const auto& skippedCache : {finishedPriorityCache, finishedRecentCache, finishedFolderCache}) {
+      if (!BookReadingStats::peekCompleted(skippedCache) || Storage.exists((skippedCache + "/layout").c_str()) ||
+          Storage.exists((skippedCache + "/charging-source-v1").c_str()))
+        fail("Charging modified a finished EPUB's cache: %s", skippedCache.c_str());
+    }
+    const auto finishedStableCache = Epub::cachePathForFilePath(finishedInFolder, "/.crosspoint");
+    if (Storage.exists(finishedStableCache.c_str())) fail("Charging migrated a finished EPUB's legacy cache");
+    if (APP_STATE.openEpubPath != finishedPriority) fail("Charging changed the current book when it was finished");
+
+    // Marking a book unfinished makes it eligible again, including under the selected folder.
+    saveCompletion(finishedInFolder, false, true);
+    chargeWhileAsleep(SleepTrigger::CableBoot);
+    if (!Storage.exists((finishedStableCache + "/layout/0/0.bin").c_str()))
+      fail("Charging skipped a book marked unfinished again");
+    RECENT_BOOKS.removeByPath(finishedRecent);
+    RECENT_BOOKS.removeByPath(fallbackPriority);
+
+    for (const auto& expected : expectedBooks) {
+      Epub prepared(expected, "/.crosspoint");
+      if (!prepared.load(false, true, Epub::XLocationLoadMode::Skip) || prepared.getSpineItemsCount() < 1)
+        fail("Missing book metadata for %s", expected.c_str());
+      const auto preparedCache = prepared.getCachePath();
+      for (int i = 0; i < prepared.getSpineItemsCount(); ++i) {
+        const auto chapter = preparedCache + "/layout/" + std::to_string(i / 32) + "/" + std::to_string(i) + ".bin";
+        if (!Storage.exists(chapter.c_str())) fail("Charging session missed chapter %d of %s", i, expected.c_str());
+      }
+      if (std::filesystem::last_write_time("fs_" + preparedCache + "/layout/0/0.bin") <= priorityStamp)
+        fail("Charging session prepared %s before the priority EPUB", expected.c_str());
+      if (Storage.exists((preparedCache + "/progress.bin").c_str())) fail("Charging session wrote reading progress");
+    }
+    FolderBookIterator walker("/books", FolderBookIterator::TraversalLimit::Skip);
+    std::string nextBook;
+    size_t visited = 0;
+    for (auto result = walker.next(nextBook); result != FolderBookIterator::Result::Done;
+         result = walker.next(nextBook)) {
+      if (result == FolderBookIterator::Result::Error) fail("Skip traversal rejected the depth limit");
+      if (result == FolderBookIterator::Result::Book) ++visited;
+    }
+    if (visited != expectedBooks.size() + 1) fail("Skip traversal lost valid siblings or visited an excluded book");
+    for (const auto& excluded : {hidden, deep}) {
+      const Epub skipped(excluded, "/.crosspoint");
+      if (Storage.exists(skipped.getCachePath().c_str())) fail("Charging session scanned %s", excluded.c_str());
+    }
+    APP_STATE.openEpubPath = previousBook;
+    const std::string first = cache + "/layout/0/0.bin";
+    const auto stamp = std::filesystem::last_write_time("fs_" + first);
+    const std::string added = leaf + "/Added.epub";
+    std::filesystem::copy_file("fs_" + path, "fs_" + added);
+    chargeWhileAsleep(SleepTrigger::CableBoot);
+    if (std::filesystem::last_write_time("fs_" + first) != stamp) fail("Rewrote a prepared chapter");
+    Epub addedBook(added, "/.crosspoint");
+    if (!Section(addedBook, 0, renderer).getCachedPageCount()) fail("Did not prepare the newly added EPUB");
+
+    const auto originalMargin = SETTINGS.screenMarginHorizontal;
+    SETTINGS.screenMarginHorizontal = originalMargin == 5 ? 10 : 5;
+    const auto readChapter = [&] {
+      std::ifstream input("fs_" + first, std::ios::binary);
+      return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    };
+    const auto previousLayout = readChapter();
+    chargeWhileAsleep(SleepTrigger::CableBoot);
+    if (readChapter() == previousLayout) fail("Skipped a changed charging layout");
+    SETTINGS.screenMarginHorizontal = originalMargin;
+    chargeWhileAsleep(SleepTrigger::CableBoot);
+
+    if (!Storage.remove(first.c_str())) fail("Could not clear charging-test chapter");
+    {
+      RenderLock lock;
+      bool cancelled = false;
+      SectionBuildOptions options{};
+      options.cancellationObserved = &cancelled;
+      // Stop at the first parser checkpoint. A retry should see only completed chapters.
+      static bool stopAtCheckpoint;
+      stopAtCheckpoint = false;
+      options.onBuildCheckpoint = [] { stopAtCheckpoint = true; };
+      options.shouldCancel = [](void*) { return stopAtCheckpoint; };
+      if (EpubReaderActivity::prepareBookWhileCharging(path, renderer, options) || !cancelled ||
+          Storage.exists(first.c_str()) || Storage.exists((first + ".part").c_str()))
+        fail("Cancelled charging build published an incomplete chapter");
+    }
+    chargeWhileAsleep();
+    if (!Storage.exists(first.c_str())) fail("Interrupted chapter was not prepared on retry");
+
+    const std::string longBook = "/charging-partial/book.epub";
+    Epub partialBook(longBook, "/.crosspoint");
+    Section shortChapter(partialBook, 0, renderer);
+    Section longChapter(partialBook, 1, renderer);
+    struct StopDuringChapter {
+      std::string temporaryCache;
+      int checks = 0;
+    };
+    const auto interruptLongChapter = [&] {
+      RenderLock lock;
+      StopDuringChapter stop{partialBook.getCachePath() + "/layout/0/1.bin.part"};
+      bool cancelled = false;
+      SectionBuildOptions options{};
+      options.cancellationObserved = &cancelled;
+      options.cancelContext = &stop;
+      options.shouldCancel = [](void* context) {
+        auto& stop = *static_cast<StopDuringChapter*>(context);
+        // Let the short first chapter finish and the second parse several pages.
+        return Storage.exists(stop.temporaryCache.c_str()) && ++stop.checks > 12;
+      };
+      const bool finished = EpubReaderActivity::prepareBookWhileCharging(longBook, renderer, options);
+      return !finished && cancelled && shortChapter.getCachedPageCount() && !longChapter.getCachedPageCount() &&
+             longChapter.getParagraphIndexForPage(0) && !Storage.exists(stop.temporaryCache.c_str());
+    };
+    if (!interruptLongChapter()) fail("Interrupted charging build did not preserve a readable partial chapter");
+    const auto shortPath = "fs_" + partialBook.getCachePath() + "/layout/0/0.bin";
+    const auto shortStamp = std::filesystem::last_write_time(shortPath);
+    APP_STATE.chargePreparationFolder = "/charging-partial";
+    chargeWhileAsleep();
+    if (!longChapter.getCachedPageCount() || std::filesystem::last_write_time(shortPath) != shortStamp ||
+        Storage.exists((partialBook.getCachePath() + "/progress.bin").c_str())) {
+      fail("Charging retry did not finish the partial chapter safely");
+    }
+    const auto margin = SETTINGS.screenMarginHorizontal;
+    SETTINGS.screenMarginHorizontal = margin == 5 ? 10 : 5;
+    if (!interruptLongChapter()) fail("Interrupted charging build did not save pages after a layout change");
+    SETTINGS.screenMarginHorizontal = margin;
+    // Drop USB as soon as writes start. The final blank frame must replace the live indicator.
+    const std::string unplugFolder = "/unplug";
+    const std::string unplugBook = unplugFolder + "/book.epub";
+    std::filesystem::create_directory("fs_" + unplugFolder);
+    std::filesystem::copy_file("fs_" + longBook, "fs_" + unplugBook);
+    static std::string unplugMarker;
+    unplugMarker = "fs_" + Epub(unplugBook, "/.crosspoint").getCachePath() + "/charging-source-v1";
+    APP_STATE.openEpubPath = unplugBook;
+    APP_STATE.chargePreparationFolder = unplugFolder;
+    ChargingBookPreparation unplugged([] { return !std::filesystem::exists(unplugMarker); });
+    if (!activityManager.goToSleep({}, &unplugged) || !unplugged.showedIndicator() || unplugged.pluggedIn())
+      fail("Unplug did not complete the sleep screen after showing Indexing");
+    const auto* pixels = renderer.getFrameBuffer();
+    if (!std::all_of(pixels, pixels + renderer.getBufferSize(), [](uint8_t byte) { return byte == 0xff; }))
+      fail("Unplug left Indexing pixels in the final blank sleep frame");
+    chargeWhileAsleep();
+    ChargingBookPreparation unchanged;
+    if (!activityManager.goToSleep({}, &unchanged) || unchanged.showedIndicator())
+      fail("An unchanged folder displayed Indexing");
+    LOG_INF("SMOKE", "Unplug cleared Indexing and a warm folder left it hidden");
+    SETTINGS.shortPwrBtn = CrossPointSettings::WAKE_ONLY;
+    SDL_Event powerTap{};
+    powerTap.type = SDL_KEYDOWN;
+    powerTap.key.keysym.scancode = SDL_SCANCODE_P;
+    if (SDL_PushEvent(&powerTap) != 1) fail("Could not inject wake request");
+    const auto [paintedOnWake, wakeRequested] = chargeWhileAsleep();
+    if (!wakeRequested || paintedOnWake) fail("Charging sleep did not go directly to the pending wake");
+    verifyChargingImageCancellation();
+    LOG_INF("SMOKE", "Simulator smoke test passed: charging preparation");
+  }
+
+  static void verifyChargingImageCancellation() {
+    const std::string path = "/charging-image.epub";
+    const Epub book(path, "/.crosspoint");
+    const auto cache = book.getCachePath();
+    RenderLock lock;
+
+    const auto userFiles = {"dictionary.bin", "links.bin", "links.bin.bak"};
+    std::filesystem::create_directories("fs_" + cache);
+    for (const auto name : userFiles) std::ofstream("fs_" + cache + "/" + name, std::ios::binary) << name;
+
+    const auto staged = cache + "/book.bin.tmp";
+    bool reachedMetadataWrite = false;
+    std::pair metadataState{&staged, &reachedMetadataWrite};
+    SectionBuildOptions metadataOptions{};
+    metadataOptions.cancelContext = &metadataState;
+    metadataOptions.shouldCancel = [](void* context) {
+      const auto& [path, reached] = *static_cast<decltype(metadataState)*>(context);
+      *reached = Storage.exists(path->c_str());
+      return *reached;
+    };
+    if (EpubReaderActivity::prepareBookWhileCharging(path, renderer, metadataOptions) || !reachedMetadataWrite ||
+        Storage.exists(staged.c_str()) || Storage.exists((cache + "/book.bin").c_str()))
+      fail("Cancelling during book metadata creation did not discard the staged metadata");
+
+    for (const auto name : userFiles) {
+      std::ifstream saved("fs_" + cache + "/" + name, std::ios::binary);
+      if (std::string{std::istreambuf_iterator<char>(saved), {}} != name)
+        fail("First charging preparation lost saved dictionary or footnote state");
+    }
+
+    // The whole chapter fits in one parser step. Once the checkpoint admits the step,
+    // a subsequent cancellation check inside the image read would drop the image and
+    // finalize that altered page before control returns to charging preparation.
+    static bool parsing;
+    parsing = false;
+    bool admittedStep = false;
+    SectionBuildOptions options{};
+    options.onBuildCheckpoint = [] { parsing = true; };
+    options.cancelContext = &admittedStep;
+    options.shouldCancel = [](void* context) {
+      auto& admitted = *static_cast<bool*>(context);
+      if (!parsing) return false;
+      return std::exchange(admitted, true);
+    };
+    if (!EpubReaderActivity::prepareBookWhileCharging(path, renderer, options) || !admittedStep)
+      fail("An admitted image parse step did not finish while cancellation was pending");
+    std::ifstream chapter("fs_" + cache + "/layout/0/0.bin", std::ios::binary);
+    const std::string bytes{std::istreambuf_iterator<char>(chapter), std::istreambuf_iterator<char>()};
+    if (bytes.find("pixel.gif") == std::string::npos)
+      fail("Charging cancellation committed a chapter without its image");
+    chapter.close();
+    if (bytes.find("Before") == std::string::npos) fail("Original charging fixture missing its text");
+    const auto receipt = cache + "/layout/prepared.bin";
+    if (!EpubReaderActivity::prepareBookWhileCharging(path, renderer, {}) || !Storage.exists(receipt.c_str()))
+      fail("Same-path replacement test needs a completed preparation receipt");
+    const auto source = "fs_" + path;
+    const auto time = std::filesystem::last_write_time(source);
+    if (std::filesystem::file_size(source) != std::filesystem::file_size("fs_/replacement.epub"))
+      fail("Replacement must keep its original size");
+    const auto progress = "fs_" + cache + "/progress.bin";
+    std::ofstream(progress, std::ios::binary) << "saved position";
+    std::filesystem::copy_file("fs_/replacement.epub", source, std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::last_write_time(source, time);
+    if (!EpubReaderActivity::prepareBookWhileCharging(path, renderer, {})) fail("Replacement failed to prepare");
+    std::ifstream revised("fs_" + cache + "/layout/0/0.bin", std::ios::binary);
+    const std::string result{std::istreambuf_iterator<char>(revised), {}};
+    std::ifstream savedProgress(progress, std::ios::binary);
+    if (result.find("Second") == std::string::npos || result.find("Before") != std::string::npos ||
+        std::string(std::istreambuf_iterator<char>(savedProgress), {}) != "saved position")
+      fail("Same-path replacement retained old text or lost reading progress");
+    if (!EpubReaderActivity::prepareBookWhileCharging(path, renderer, {}, [](void*) { return false; }))
+      fail("An unchanged replacement entered the write path");
+    LOG_INF("SMOKE", "Same-size, same-timestamp EPUB replacement refreshed text and preserved progress");
+    LOG_INF("SMOKE", "Simulator smoke test passed: charging cancellation preserved the image");
+  }
+
+  static void verifyWifiTransmitPowerSettings() {
+    JsonDocument original;
+    SETTINGS.toJson(original);
+    JsonDocument saved;
+    SETTINGS.toJson(saved);
+    const auto all = getSettingsList();
+    const auto advanced = buildSystemAdvancedSettingsList(all);
+    if (advanced.size() != 2 || advanced[0].valuePtr != &CrossPointSettings::wifiTransmitPower ||
+        advanced[0].enumRawValues != std::vector<uint8_t>({0, 60, 34, 20, 8}))
+      fail("Wi-Fi power menu does not expose the supported driver limits");
+    if (advanced[1].nameId != StrId::STR_BATTERY_LOGGING ||
+        advanced[1].valuePtr != &CrossPointSettings::batteryLogging || advanced[1].type != SettingType::TOGGLE)
+      fail("Battery Logging is missing from Advanced settings");
+    for (const uint8_t enabled : {uint8_t{0}, uint8_t{1}}) {
+      saved["batteryLogging"] = enabled;
+      if (!SETTINGS.fromJson(saved.as<JsonVariantConst>()) || !SETTINGS.saveToFile())
+        fail("Could not save Battery Logging");
+      SETTINGS.batteryLogging = !enabled;
+      if (!SETTINGS.loadFromFile() || SETTINGS.batteryLogging != enabled)
+        fail("Battery Logging did not survive a settings reload");
+    }
+    saved.remove("batteryLogging");
+    SETTINGS.fromJson(saved.as<JsonVariantConst>());
+    if (SETTINGS.batteryLogging != 0) fail("Battery Logging must be opt-in when upgrading");
+
+    for (const uint8_t power : WifiTransmitPower::TRANSMIT_POWER_LEVELS) {
+      saved["wifiTransmitPower"] = power;
+      if (!SETTINGS.fromJson(saved.as<JsonVariantConst>()) || SETTINGS.wifiTransmitPower != power ||
+          WifiTransmitPower::getLimit() != power)
+        fail("Wi-Fi transmit power did not survive JSON import");
+      if (!SETTINGS.saveToFile()) fail("Cannot save Wi-Fi transmit power");
+      SETTINGS.wifiTransmitPower = 255;
+      WifiTransmitPower::setLimit(0);
+      if (!SETTINGS.loadFromFile() || SETTINGS.wifiTransmitPower != power || WifiTransmitPower::getLimit() != power)
+        fail("Wi-Fi transmit power did not survive a settings reload");
+    }
+    saved.remove("wifiTransmitPower");
+    SETTINGS.wifiTransmitPower = 34;
+    SETTINGS.fromJson(saved.as<JsonVariantConst>());
+    if (SETTINGS.wifiTransmitPower != 0 || WifiTransmitPower::getLimit() != 0)
+      fail("Old settings must leave Wi-Fi transmit power at Default");
+    saved["wifiTransmitPower"] = 255;
+    SETTINGS.fromJson(saved.as<JsonVariantConst>());
+    if (SETTINGS.wifiTransmitPower != 0 || WifiTransmitPower::getLimit() != 0)
+      fail("Invalid Wi-Fi transmit power did not fall back to Default");
+
+    SETTINGS.menuNavigation = CrossPointSettings::MENU_NAV_DIRECTIONAL;
+    RenderLock lock;
+    applyRequestedTheme();
+    SettingsActivity editor(renderer, mappedInputManager);
+    editor.onEnter();
+    const auto press = [&](MappedInputManager::Button button) {
+      mappedInputManager.simulatorInjectRelease(button);
+      editor.loop();
+      mappedInputManager.simulatorClearInputFrame();
+    };
+    for (int i = 0; i < 3; ++i) press(MappedInputManager::Button::Confirm);
+    if (editor.simulatorCategoryIndex() != 3) fail("Cannot reach System settings");
+    const auto system = buildSystemSettingsParentList(all);
+    const auto row = std::find_if(system.begin(), system.end(), [](const SettingInfo& setting) {
+      return setting.action == SettingAction::SystemAdvanced;
+    });
+    if (row == system.end()) fail("Advanced settings submenu is missing");
+    for (size_t i = 0; i <= static_cast<size_t>(row - system.begin()); ++i)
+      press(mappedInputManager.menuButton(MappedInputManager::Button::Down));
+    press(MappedInputManager::Button::Confirm);
+    if (editor.simulatorActiveSubmenu() != SettingAction::SystemAdvanced) fail("Cannot open Advanced settings");
+    editor.render(std::move(lock));
+    captureStatusBarScreen("wifi-power-advanced");
+    press(MappedInputManager::Button::Confirm);
+    if (!editor.simulatorOptionPopupActive()) fail("Wi-Fi power picker did not open");
+    editor.render(std::move(lock));
+    captureStatusBarScreen("wifi-power-options");
+    for (int i = 0; i < 2; ++i) press(mappedInputManager.menuButton(MappedInputManager::Button::Down));
+    mappedInputManager.simulatorInjectPress(MappedInputManager::Button::Confirm);
+    editor.loop();
+    mappedInputManager.simulatorClearInputFrame();
+    if (editor.simulatorOptionPopupActive() || SETTINGS.wifiTransmitPower != 34 || WifiTransmitPower::getLimit() != 34)
+      fail("Wi-Fi power picker did not select 8.5 dBm");
+    SETTINGS.wifiTransmitPower = 0;
+    if (!SETTINGS.loadFromFile() || SETTINGS.wifiTransmitPower != 34)
+      fail("Wi-Fi power picker did not persist its selection");
+    editor.render(std::move(lock));
+    captureStatusBarScreen("wifi-power-selected");
+    editor.onExit();
+    SETTINGS.fromJson(original.as<JsonVariantConst>());
+    if (!SETTINGS.saveToFile()) fail("Cannot restore Wi-Fi power test settings");
+    LOG_INF("SMOKE", "Simulator smoke test passed: Wi-Fi transmit power defaults, validation, persistence and picker");
+  }
+
+  static void verifyTiltPageTurnSettings() {
+    // Device/web lists own their descriptors. Persistence visits the identical
+    // catalog without retaining a global copy or depending on UI lifetimes.
+    {
+      auto first = getBaseSettingsList();
+      const auto second = getBaseSettingsList();
+      if (first.size() > getBaseSettingsCapacity()) fail("Settings capacity is too small");
+      size_t index = 0;
+      forEachBaseSetting([&](const SettingInfo& setting) {
+        if (index >= second.size()) fail("Streamed catalog has extra descriptors");
+        const auto& expected = second[index++];
+        if (setting.nameId != expected.nameId || setting.type != expected.type ||
+            setting.valuePtr != expected.valuePtr || setting.value16Ptr != expected.value16Ptr ||
+            setting.stringOffset != expected.stringOffset || setting.stringMaxLen != expected.stringMaxLen ||
+            setting.obfuscated != expected.obfuscated || setting.key != expected.key ||
+            setting.enumValues != expected.enumValues || setting.enumRawValues != expected.enumRawValues ||
+            setting.enumStringValues != expected.enumStringValues)
+          fail("Streamed settings descriptor differs from owned catalog");
+      });
+      if (index != second.size()) fail("Streamed catalog is missing descriptors");
+      first.front().enumRawValues.clear();
+      if (second.front().enumRawValues.empty()) fail("Settings lists share mutable storage");
+      JsonDocument saved;
+      SETTINGS.toJson(saved);
+      for (const auto& setting : second) {
+        if (!setting.key || (!setting.valuePtr && !setting.value16Ptr && !setting.stringOffset)) continue;
+        const std::string key = std::string(setting.key) + (setting.obfuscated ? "_obf" : "");
+        if (saved[key].isNull()) fail("Persisted descriptor missing from settings JSON: %s", key.c_str());
+      }
+      const uint8_t originalTracking = SETTINGS.trackReadingStats;
+      const uint8_t originalShortcut = SETTINGS.shortPwrBtn;
+      SETTINGS.trackReadingStats = 0;
+      SETTINGS.shortPwrBtn = CrossPointSettings::READING_STATS;
+      JsonDocument disabled;
+      SETTINGS.toJson(disabled);
+      SETTINGS.fromJson(disabled.as<JsonVariantConst>());
+      if (SETTINGS.shortPwrBtn != CrossPointSettings::READING_STATS)
+        fail("Disabled stats tracking discarded a persisted shortcut");
+      const auto hidden = getSettingsList();
+      const auto power = std::find_if(hidden.begin(), hidden.end(),
+                                      [](const SettingInfo& setting) { return settingKeyIs(setting, "shortPwrBtn"); });
+      if (power == hidden.end() || std::find(power->enumRawValues.begin(), power->enumRawValues.end(),
+                                             CrossPointSettings::READING_STATS) != power->enumRawValues.end())
+        fail("Stats shortcut still offered while tracking is disabled");
+      SETTINGS.trackReadingStats = originalTracking;
+      SETTINGS.shortPwrBtn = originalShortcut;
+      LOG_INF("SMOKE", "Settings catalog ownership and streamed persistence checks passed (%zu entries)", index);
+    }
+    JsonDocument original;
+    SETTINGS.toJson(original);
+    const auto all = getSettingsList();
+    const auto controls = buildControlsSettingsParentList(all);
+    const auto verifyRows = [](const std::vector<SettingInfo>& rows) {
+      const auto direction = std::find_if(rows.begin(), rows.end(), [](const SettingInfo& setting) {
+        return settingKeyIs(setting, "tiltPageTurnDirection");
+      });
+      const auto sensitivity = std::find_if(rows.begin(), rows.end(), [](const SettingInfo& setting) {
+        return settingKeyIs(setting, "tiltSensitivity");
+      });
+      const auto nextOnly = std::find_if(rows.begin(), rows.end(), [](const SettingInfo& setting) {
+        return settingKeyIs(setting, "tiltNextPageOnly");
+      });
+      if (!QuickActions::supportsTiltPageTurn()) {
+        if (direction != rows.end() || sensitivity != rows.end() || nextOnly != rows.end())
+          fail("Tilt settings exposed without a gyroscope");
+        return;
+      }
+      if (direction == rows.end() || sensitivity == rows.end() || sensitivity != direction + 1 ||
+          sensitivity->type != SettingType::ENUM || sensitivity->nameId != StrId::STR_TILT_SENSITIVITY ||
+          sensitivity->valuePtr != &CrossPointSettings::tiltSensitivity ||
+          sensitivity->enumValues != std::vector<StrId>({StrId::STR_SENSITIVITY_LOW, StrId::STR_SENSITIVITY_NORMAL,
+                                                         StrId::STR_SENSITIVITY_HIGH}) ||
+          std::count_if(rows.begin(), rows.end(),
+                        [](const SettingInfo& setting) { return settingKeyIs(setting, "tiltSensitivity"); }) != 1 ||
+          nextOnly == rows.end() || nextOnly != sensitivity + 1 || nextOnly->type != SettingType::TOGGLE ||
+          nextOnly->nameId != StrId::STR_TILT_NEXT_PAGE_ONLY ||
+          nextOnly->valuePtr != &CrossPointSettings::tiltNextPageOnly ||
+          std::count_if(rows.begin(), rows.end(),
+                        [](const SettingInfo& setting) { return settingKeyIs(setting, "tiltNextPageOnly"); }) != 1)
+        fail("Tilt Next Page Only row order, binding, or availability mismatch");
+    };
+    verifyRows(all);
+    verifyRows(controls);
+    if (SETTINGS.tiltSensitivity != TiltSensitivity::NORMAL) fail("Tilt sensitivity must default to Normal");
+    JsonDocument sensitivitySettings;
+    SETTINGS.toJson(sensitivitySettings);
+    for (const uint8_t sensitivity :
+         {TiltSensitivity::LOW_SENSITIVITY, TiltSensitivity::NORMAL, TiltSensitivity::HIGH_SENSITIVITY}) {
+      sensitivitySettings["tiltSensitivity"] = sensitivity;
+      SETTINGS.fromJson(sensitivitySettings.as<JsonVariantConst>());
+      if (SETTINGS.tiltSensitivity != sensitivity) fail("Tilt sensitivity JSON import changed a valid value");
+      if (!SETTINGS.saveToFile()) fail("Cannot save tilt sensitivity");
+      SETTINGS.tiltSensitivity = 255;
+      if (!SETTINGS.loadFromFile() || SETTINGS.tiltSensitivity != sensitivity)
+        fail("Tilt sensitivity did not survive disk reload");
+    }
+    sensitivitySettings.remove("tiltSensitivity");
+    SETTINGS.fromJson(sensitivitySettings.as<JsonVariantConst>());
+    if (SETTINGS.tiltSensitivity != TiltSensitivity::NORMAL) fail("Old settings must restore Normal tilt sensitivity");
+    sensitivitySettings["tiltSensitivity"] = 255;
+    SETTINGS.tiltSensitivity = TiltSensitivity::HIGH_SENSITIVITY;
+    SETTINGS.fromJson(sensitivitySettings.as<JsonVariantConst>());
+    if (SETTINGS.tiltSensitivity != TiltSensitivity::NORMAL) fail("Invalid tilt sensitivity must fall back to Normal");
+    if (!QuickActions::supportsTiltPageTurn()) {
+      SETTINGS.tiltPageTurn = 1;
+      SETTINGS.tiltPageTurnDirection = 2;
+      SETTINGS.tiltNextPageOnly = 1;
+      if (!SETTINGS.saveToFile()) fail("Cannot save tilt settings without a gyroscope");
+      SETTINGS.tiltPageTurn = 0;
+      SETTINGS.tiltPageTurnDirection = 0;
+      SETTINGS.tiltNextPageOnly = 0;
+      if (!SETTINGS.loadFromFile() || SETTINGS.tiltPageTurn != 1 || SETTINGS.tiltPageTurnDirection != 2 ||
+          SETTINGS.tiltNextPageOnly != 1)
+        fail("Failed IMU probe lost saved tilt settings");
+      SETTINGS.fromJson(original.as<JsonVariantConst>());
+      if (!SETTINGS.saveToFile()) fail("Cannot restore tilt settings after persistence check");
+      LOG_INF("SMOKE", "Simulator smoke test passed: tilt settings persist and remain hidden without a gyroscope");
+      return;
+    }
+    if (SETTINGS.tiltNextPageOnly != 0) fail("Tilt Next Page Only must default to Off");
+
+    SETTINGS.tiltNextPageOnly = 1;
+    if (!SETTINGS.saveToFile()) fail("Cannot save tilt preference");
+    SETTINGS.tiltNextPageOnly = 0;
+    if (!SETTINGS.loadFromFile() || SETTINGS.tiltNextPageOnly != 1) fail("Tilt preference did not reload from disk");
+    JsonDocument saved;
+    SETTINGS.toJson(saved);
+    SETTINGS.tiltNextPageOnly = 0;
+    SETTINGS.fromJson(saved.as<JsonVariantConst>());
+    if (SETTINGS.tiltNextPageOnly != 1) fail("Tilt preference did not survive JSON export/import");
+    saved.remove("tiltNextPageOnly");
+    SETTINGS.fromJson(saved.as<JsonVariantConst>());
+    if (SETTINGS.tiltNextPageOnly != 0) fail("Old settings export must restore bidirectional tilt");
+    saved["tiltNextPageOnly"] = 255;
+    SETTINGS.fromJson(saved.as<JsonVariantConst>());
+    if (SETTINGS.tiltNextPageOnly != 0) fail("Invalid tilt preference did not fall back to Off");
+
+    // Activate the actual Controls row, then reload its saved value.
+    SETTINGS.menuNavigation = CrossPointSettings::MENU_NAV_DIRECTIONAL;
+    SETTINGS.tiltPageTurn = 1;
+    RenderLock lock;
+    SettingsActivity editor(renderer, mappedInputManager);
+    editor.onEnter();
+    const auto press = [&](MappedInputManager::Button button) {
+      mappedInputManager.simulatorInjectRelease(button);
+      editor.loop();
+      mappedInputManager.simulatorClearInputFrame();
+    };
+    press(MappedInputManager::Button::Confirm);
+    press(MappedInputManager::Button::Confirm);
+    if (editor.simulatorCategoryIndex() != 2) fail("Cannot reach Controls for tilt preference");
+    const auto row = std::find_if(controls.begin(), controls.end(),
+                                  [](const SettingInfo& setting) { return settingKeyIs(setting, "tiltNextPageOnly"); });
+    for (size_t i = 0; i <= static_cast<size_t>(row - controls.begin()); ++i)
+      press(mappedInputManager.menuButton(MappedInputManager::Button::Down));
+    editor.render(std::move(lock));
+    captureStatusBarScreen("tilt-next-page-only-off");
+    press(MappedInputManager::Button::Confirm);
+    if (SETTINGS.tiltNextPageOnly != 1) fail("Controls row did not enable Next Page Only");
+    editor.render(std::move(lock));
+    captureStatusBarScreen("tilt-next-page-only-on");
+    SETTINGS.tiltNextPageOnly = 0;
+    if (!SETTINGS.loadFromFile() || SETTINGS.tiltNextPageOnly != 1)
+      fail("Controls row did not persist tilt preference");
+    // Exercise the real sensitivity picker and its persisted selection.
+    press(mappedInputManager.menuButton(MappedInputManager::Button::Up));
+    press(MappedInputManager::Button::Confirm);
+    if (!editor.simulatorOptionPopupActive()) fail("Tilt sensitivity picker did not open");
+    editor.render(std::move(lock));
+    captureStatusBarScreen("tilt-sensitivity-options");
+    press(mappedInputManager.menuButton(MappedInputManager::Button::Down));
+    mappedInputManager.simulatorInjectPress(MappedInputManager::Button::Confirm);
+    editor.loop();
+    mappedInputManager.simulatorClearInputFrame();
+    if (editor.simulatorOptionPopupActive() || SETTINGS.tiltSensitivity != TiltSensitivity::HIGH_SENSITIVITY)
+      fail("Tilt sensitivity picker did not select High");
+    editor.render(std::move(lock));
+    captureStatusBarScreen("tilt-sensitivity-high");
+    SETTINGS.tiltSensitivity = TiltSensitivity::NORMAL;
+    if (!SETTINGS.loadFromFile() || SETTINGS.tiltSensitivity != TiltSensitivity::HIGH_SENSITIVITY)
+      fail("Tilt sensitivity picker did not persist High");
+    editor.onExit();
+    SETTINGS.fromJson(original.as<JsonVariantConst>());
+    if (!SETTINGS.saveToFile()) fail("Cannot restore tilt test settings");
+    LOG_INF("SMOKE", "Simulator smoke test passed: tilt settings order, device toggle, disk and JSON persistence");
   }
 
   static void verifyReaderControlsSettings() {
@@ -1639,24 +6026,13 @@ class SimulatorSmokeTest {
     SETTINGS.fromJson(navigationOriginal.as<JsonVariantConst>());
     const auto gestures = buildControlsTapsGesturesSettingsList(all);
     if (gpio.hasTouch()) {
-      if (gestures.empty() || gestures[0].nameId != StrId::STR_TOUCH_READER_CONTROLS ||
-          gestures[0].valuePtr != &CrossPointSettings::touchReaderControls) {
-        fail("Reader touch toggle missing from device gesture settings");
-      }
-      if (gestures.size() < 4 || gestures[1].nameId != StrId::STR_NEXT_PAGE ||
-          gestures[2].nameId != StrId::STR_PREV_PAGE || gestures[1].enumValues != gestures[2].enumValues) {
-        fail("Page gesture settings order/options mismatch");
-      }
-      if (gpio.supportsMultiTouch() && (gestures.size() < 5 || gestures[4].nameId != StrId::STR_TWO_FINGER_ROTATION)) {
-        fail("Two-finger rotation gesture setting order mismatch");
-      }
-      const size_t statusIndex = gpio.supportsMultiTouch() ? 5 : 3;
-      if (gestures.size() <= statusIndex || gestures[statusIndex].nameId != StrId::STR_TAP_HIDE_STATUS_BAR) {
-        fail("Status bar gesture setting order mismatch");
-      }
+      if (hasSettingByName(all, StrId::STR_TOUCH_READER_CONTROLS)) fail("Retired touch setting still visible");
+      if (gestures.size() < 3 || gestures[0].nameId != StrId::STR_NEXT_PAGE ||
+          gestures[1].nameId != StrId::STR_PREV_PAGE)
+        fail("Page gesture settings missing");
       JsonDocument beforeEditor;
       SETTINGS.toJson(beforeEditor);
-      SETTINGS.touchReaderControls = CrossPointSettings::TOUCH_READER_OFF;
+      SETTINGS.disablePageTurnGestures = 1;
       RenderLock editorLock;
       SettingsActivity editor(renderer, mappedInputManager);
       editor.onEnter();
@@ -1679,12 +6055,31 @@ class SimulatorSmokeTest {
       if (editor.simulatorActiveSubmenu() != SettingAction::ControlsTapsGestures)
         fail("Cannot open Taps & Gestures settings");
       editor.render(std::move(editorLock));
-      captureStatusBarScreen("touch-reader-controls-off");
+      captureStatusBarScreen("page-gestures-disabled");
       press(MappedInputManager::Button::Confirm);
-      if (SETTINGS.touchReaderControls != CrossPointSettings::TOUCH_READER_ON)
-        fail("Device setting did not re-enable reader touch controls");
+      if (editor.simulatorOptionPopupActive()) fail("Disabled page gesture opened picker");
+      SETTINGS.disablePageTurnGestures = 0;
       editor.render(std::move(editorLock));
-      captureStatusBarScreen("touch-reader-controls-on");
+      captureStatusBarScreen("taps-and-gestures");
+      press(MappedInputManager::Button::Confirm);
+      if (!editor.simulatorOptionPopupActive()) fail("Enabled page gesture picker unavailable");
+      press(MappedInputManager::Button::Back);
+      const auto hold = std::find_if(gestures.begin(), gestures.end(), [](const SettingInfo& setting) {
+        return setting.nameId == StrId::STR_WORD_HOLD_ACTION;
+      });
+      if (hold == gestures.end() || hold->enumValues.size() <= CrossPointSettings::WORD_HOLD_ASK ||
+          hold->enumValues[CrossPointSettings::WORD_HOLD_ASK] != StrId::STR_ASK)
+        fail("Missing Ask option for long-press text");
+      for (int i = 0; i < std::distance(gestures.begin(), hold); ++i)
+        press(mappedInputManager.menuButton(MappedInputManager::Button::Down));
+      press(MappedInputManager::Button::Confirm);
+      if (!editor.simulatorOptionPopupActive()) fail("Long-press text picker unavailable");
+      editor.render(std::move(editorLock));
+      captureStatusBarScreen("long-press-text-options");
+      press(MappedInputManager::Button::Back);
+      editor.simulatorOpenFrontButtons();
+      editor.render(std::move(editorLock));
+      captureStatusBarScreen("front-button-shortcuts");
       editor.onExit();
       SETTINGS.fromJson(beforeEditor.as<JsonVariantConst>());
     } else if (!gestures.empty()) {
@@ -1704,6 +6099,24 @@ class SimulatorSmokeTest {
     }
     JsonDocument original;
     SETTINGS.toJson(original);
+    for (const bool importingCrossPoint : {false, true}) {
+      for (uint8_t spacing = 0; spacing <= CrossPointSettings::MAX_WORD_SPACING; ++spacing) {
+        JsonDocument savedSpacing;
+        savedSpacing["wordSpacing"] = spacing;
+        SETTINGS.fromJson(savedSpacing.as<JsonVariantConst>(), importingCrossPoint);
+        if (SETTINGS.wordSpacing != spacing) fail("CrossInk word spacing changed during settings load");
+      }
+    }
+    JsonDocument crossPointSpacing;
+    crossPointSpacing["wordSpacing"] = 100;
+    SETTINGS.fromJson(crossPointSpacing.as<JsonVariantConst>(), true);
+    if (SETTINGS.wordSpacing != 0) fail("CrossPoint normal word spacing did not migrate to level 0");
+    JsonDocument migratedSpacing;
+    SETTINGS.toJson(migratedSpacing);
+    SETTINGS.wordSpacing = 4;
+    SETTINGS.fromJson(migratedSpacing.as<JsonVariantConst>());
+    if (SETTINGS.wordSpacing != 0) fail("Migrated word spacing did not survive reload");
+    SETTINGS.fromJson(original.as<JsonVariantConst>());
     for (uint8_t mode = 0; mode <= CrossPointSettings::PAGE_TURN_GESTURE_DISABLED; ++mode) {
       JsonDocument legacy;
       legacy["pageTurnGesture"] = mode;
@@ -1719,7 +6132,7 @@ class SimulatorSmokeTest {
       crosspoint["touchReaderControls"] = mode;
       crosspoint["disableReaderTouchscreen"] = 1;
       SETTINGS.fromJson(crosspoint.as<JsonVariantConst>(), true);
-      if (SETTINGS.disableReaderTouchscreen || SETTINGS.touchReaderControls != (mode != 0) ||
+      if (SETTINGS.disableReaderTouchscreen || SETTINGS.disablePageTurnGestures ||
           SETTINGS.pageTurnGesture != importedGestures[mode] ||
           SETTINGS.previousPageGesture != importedGestures[mode]) {
         fail("CrossPoint touch settings migration mismatch");
@@ -1730,7 +6143,7 @@ class SimulatorSmokeTest {
       SETTINGS.pageTurnGesture = CrossPointSettings::PAGE_TURN_GESTURE_DISABLED;
       SETTINGS.previousPageGesture = CrossPointSettings::PAGE_TURN_GESTURE_DISABLED;
       SETTINGS.fromJson(migrated.as<JsonVariantConst>());
-      if (SETTINGS.disableReaderTouchscreen || SETTINGS.touchReaderControls != (mode != 0) ||
+      if (SETTINGS.disableReaderTouchscreen || SETTINGS.disablePageTurnGestures ||
           SETTINGS.pageTurnGesture != importedGestures[mode] ||
           SETTINGS.previousPageGesture != importedGestures[mode]) {
         fail("Migrated CrossPoint touch settings did not survive reload");
@@ -1776,16 +6189,18 @@ class SimulatorSmokeTest {
     const String savedLegacySettings = hadLegacySettings ? Storage.readFile(LEGACY_SETTINGS_FILE_JSON) : String();
 
     JsonDocument crossInkSettings;
-    crossInkSettings["touchReaderControls"] = CrossPointSettings::TOUCH_READER_ON;
+    crossInkSettings["touchReaderControls"] = 1;
     crossInkSettings["pageTurnGesture"] = CrossPointSettings::TAP_ONLY;
     crossInkSettings["previousPageGesture"] = CrossPointSettings::SWIPE_ONLY;
     crossInkSettings["disableReaderTouchscreen"] = 0;
+    crossInkSettings["wordSpacing"] = 4;
     String crossInkJson;
     serializeJson(crossInkSettings, crossInkJson);
 
     JsonDocument crossPointSettings;
     crossPointSettings["touchReaderControls"] = 2;
     crossPointSettings["disableReaderTouchscreen"] = 1;
+    crossPointSettings["wordSpacing"] = 100;
     String crossPointJson;
     serializeJson(crossPointSettings, crossPointJson);
 
@@ -1798,7 +6213,7 @@ class SimulatorSmokeTest {
     SETTINGS.previousPageGesture = CrossPointSettings::PAGE_TURN_GESTURE_DISABLED;
     if (!SETTINGS.loadFromFile() || SETTINGS.disableReaderTouchscreen ||
         SETTINGS.pageTurnGesture != CrossPointSettings::TAP_ONLY ||
-        SETTINGS.previousPageGesture != CrossPointSettings::SWIPE_ONLY) {
+        SETTINGS.previousPageGesture != CrossPointSettings::SWIPE_ONLY || SETTINGS.wordSpacing != 4) {
       fail("CrossInk settings file did not take precedence over CrossPoint settings");
     }
 
@@ -1822,9 +6237,19 @@ class SimulatorSmokeTest {
     if (!SETTINGS.loadFromFile() || SETTINGS.disableReaderTouchscreen ||
         SETTINGS.pageTurnGesture != CrossPointSettings::TAP_ONLY ||
         SETTINGS.previousPageGesture != CrossPointSettings::SWIPE_ONLY || !Storage.exists(crossInkSettingsPath) ||
-        Storage.exists(CROSSINK_SETTINGS_FILE_BAK)) {
+        Storage.exists(CROSSINK_SETTINGS_FILE_BAK) || SETTINGS.wordSpacing != 4) {
       fail("Interrupted CrossInk settings save did not recover before CrossPoint import");
     }
+
+    if (!Storage.remove(crossInkSettingsPath)) fail("Could not remove CrossInk settings migration fixture");
+    if (!SETTINGS.loadFromFile() || SETTINGS.wordSpacing != 0 || !Storage.exists(crossInkSettingsPath)) {
+      fail("CrossPoint word spacing file migration failed");
+    }
+    SETTINGS.wordSpacing = 4;
+    if (!SETTINGS.loadFromFile() || SETTINGS.wordSpacing != 0) {
+      fail("Migrated word spacing was not saved to CrossInk settings");
+    }
+    LOG_INF("SMOKE", "CrossPoint word spacing migration and CrossInk spacing preservation passed");
 
     if (hadCrossInkSettings) {
       if (!Storage.writeFile(crossInkSettingsPath, savedCrossInkSettings)) fail("Could not restore CrossInk settings");
@@ -1905,8 +6330,8 @@ class SimulatorSmokeTest {
       fail("Quick Actions is missing from the Power + Up chord setting");
     }
     if (CrossPointSettings::HOME_READER != 36 || CrossPointSettings::SELECT_CHAPTER != 38 ||
-        CrossPointSettings::SHORT_PWRBTN_COUNT != 40 || CrossPointSettings::CHORD_HOME_READER != 32 ||
-        CrossPointSettings::CHORD_SELECT_CHAPTER != 34 || CrossPointSettings::POWER_CHORD_ACTION_COUNT != 36) {
+        CrossPointSettings::SHORT_PWRBTN_COUNT != 41 || CrossPointSettings::CHORD_HOME_READER != 32 ||
+        CrossPointSettings::CHORD_SELECT_CHAPTER != 34 || CrossPointSettings::POWER_CHORD_ACTION_COUNT != 37) {
       fail("Home/Reader changed persisted shortcut IDs or counts");
     }
     if (QuickActions::actionLabel(CrossPointSettings::HOME_READER) != StrId::STR_HOME_READER) {
@@ -2295,12 +6720,12 @@ class SimulatorSmokeTest {
         fail("Side-button menu is missing an individual shortcut");
     }
 
-    SideButtonShortcuts shortcuts;
+    ReaderButtonShortcuts shortcuts;
     mappedInputManager.simulatorInjectPress(MappedInputManager::Button::Up);
     const auto heldUp = shortcuts.update(mappedInputManager, 1000);
     if (!heldUp.consumed) fail("Side-button press was not captured");
     mappedInputManager.injectRelease(MappedInputManager::Button::Right);
-    if (SideButtonShortcuts::shouldConsume(heldUp, mappedInputManager))
+    if (ReaderButtonShortcuts::shouldConsume(heldUp, mappedInputManager))
       fail("Side-button hold swallowed a chord page turn");
     mappedInputManager.clearInjectedReleases();
     mappedInputManager.simulatorClearInputFrame();
@@ -2323,6 +6748,9 @@ class SimulatorSmokeTest {
         shortcuts.update(mappedInputManager, 2900).triggered)
       fail("Side-button long release leaked into the next activity");
     mappedInputManager.simulatorClearInputFrame();
+    // The synthetic release above is not a physical GPIO release, so update
+    // once after the frame ends to expire the physical release suppression.
+    mappedInputManager.update();
     if (shortcuts.update(mappedInputManager, 3000).triggered) fail("Side-button long action dispatched twice");
 
     ButtonShortcutController lock;
@@ -2356,6 +6784,21 @@ class SimulatorSmokeTest {
     parked.device = "Phone";
     parked.timestamp = 2;
     return !parked.document.empty() && SyncParked::park(parked);
+  }
+
+  static bool writeProgressSnapshot(const char* bookPath, const char* outputPath = "/progress-result.json") {
+    const Epub epub(bookPath, "/.crosspoint");
+    EpubReaderUtils::Progress progress;
+    if (!EpubReaderUtils::loadProgress(epub, progress, "SMOKE")) return false;
+    JsonDocument snapshot;
+    snapshot["spine"] = progress.spineIndex;
+    snapshot["page"] = progress.pageNumber;
+    snapshot["pages"] = progress.pageCount;
+    snapshot["offset"] = progress.visibleTextOffset;
+    snapshot["hasOffset"] = progress.hasVisibleTextOffset;
+    std::string serialized;
+    serializeJson(snapshot, serialized);
+    return Storage.writeFile(outputPath, serialized.c_str());
   }
 
   [[noreturn]] static void fail(const char* message) {
@@ -2398,6 +6841,80 @@ class SimulatorSmokeTest {
     RenderLock lock;
     const auto capture = [&](const std::string& name) { captureStatusBarScreen(name.c_str()); };
     const char* longTitle = "Les paramètres globaux très longs avec descendantes gypsy jumping";
+    {
+      // A frame keeps its sample even if a new poll becomes due between its two bars.
+      renderer.setOrientation(GfxRenderer::Portrait);
+      ReaderStatusBarConfig batteryBar;
+      batteryBar.slots.fill(ReaderStatusBarItem::Empty);
+      batteryBar.slots[ReaderStatusBarConfig::CENTER] = ReaderStatusBarItem::Battery;
+      batteryBar.progressBar = CrossPointSettings::HIDE_PROGRESS;
+      ReaderStatusBarContent content;
+      for (const auto style : {ReaderStatusBarBatteryStyle::IconAndPercent, ReaderStatusBarBatteryStyle::IconOnly,
+                               ReaderStatusBarBatteryStyle::PercentOnly}) {
+        batteryBar.batteryStyle = style;
+        for (const auto position : {ReaderStatusBarPosition::Top, ReaderStatusBarPosition::Bottom}) {
+          const auto drawSample = [&](const int percent) {
+            content.batteryPercentage = percent;
+            renderer.clearScreen();
+            GUI.drawReaderStatusBar(renderer, position, content, &batteryBar);
+            return hashBytes(renderer.getFrameBuffer(), renderer.getBufferSize());
+          };
+          const auto low = drawSample(10);
+          const auto high = drawSample(90);
+          // USB icons intentionally show a fixed lightning bolt, independent of percentage.
+          const bool showsPercentage = style != ReaderStatusBarBatteryStyle::IconOnly || !gpio.isUsbConnected();
+          if ((showsPercentage && low == high) || drawSample(10) != low) {
+            fail("Reader bar ignored its frame's battery snapshot (style=%d, position=%d)", static_cast<int>(style),
+                 static_cast<int>(position));
+          }
+        }
+      }
+      content.batteryPercentage = 13;
+      batteryBar.batteryStyle = ReaderStatusBarBatteryStyle::IconAndPercent;
+      renderer.clearScreen();
+      GUI.drawReaderStatusBar(renderer, ReaderStatusBarPosition::Top, content, &batteryBar);
+      GUI.drawReaderStatusBar(renderer, ReaderStatusBarPosition::Bottom, content, &batteryBar);
+      capture("battery-shared-snapshot-13");
+      LOG_INF("SMOKE", "Battery frame snapshots verified across both bars and all styles");
+    }
+    {
+      // Centered bars: every separator, then a long title on a bookmarked page.
+      renderer.setOrientation(GfxRenderer::Portrait);
+      ReaderStatusBarContent content;
+      content.bookProgress = 64;
+      content.chapterPage = 4;
+      content.chapterPageCount = 12;
+      content.chapterTitle = "Chapter 3";
+      content.timeLeftChapter = "12m";
+      content.previewClock = "10:30";
+      ReaderStatusBarConfig centeredBar;
+      centeredBar.centered = true;
+      centeredBar.slots = {ReaderStatusBarItem::Clock,
+                           ReaderStatusBarItem::TimeLeftChapter,
+                           ReaderStatusBarItem::Empty,
+                           ReaderStatusBarItem::TitleChapter,
+                           ReaderStatusBarItem::ChapterPageCount,
+                           ReaderStatusBarItem::BookProgressPercentage,
+                           ReaderStatusBarItem::Battery};
+      std::array<uint64_t, static_cast<size_t>(ReaderStatusBarSeparator::Count)> hashes{};
+      for (uint8_t sep = 0; sep < hashes.size(); ++sep) {
+        centeredBar.separator = static_cast<ReaderStatusBarSeparator>(sep);
+        renderer.clearScreen();
+        GUI.drawReaderStatusBar(renderer, ReaderStatusBarPosition::Top, content, &centeredBar);
+        GUI.drawReaderStatusBar(renderer, ReaderStatusBarPosition::Bottom, content, &centeredBar);
+        hashes[sep] = hashBytes(renderer.getFrameBuffer(), renderer.getBufferSize());
+        capture("centered-separator-" + std::to_string(sep));
+      }
+      if (hashes[0] == hashes[1] || hashes[1] == hashes[2] || hashes[0] == hashes[2])
+        fail("Centered status bar separators did not change the rendered bar");
+      content.chapterTitle = longTitle;
+      content.bookmarked = true;
+      centeredBar.separator = ReaderStatusBarSeparator::Bullet;
+      renderer.clearScreen();
+      GUI.drawReaderStatusBar(renderer, ReaderStatusBarPosition::Top, content, &centeredBar);
+      GUI.drawReaderStatusBar(renderer, ReaderStatusBarPosition::Bottom, content, &centeredBar);
+      capture("centered-long-title-bookmarked");
+    }
     for (uint8_t theme = 0; theme < CrossPointSettings::UI_THEME_COUNT; ++theme) {
       if (theme == CrossPointSettings::COVER_GRID && !UITheme::supportsCoverGrid()) continue;
       SETTINGS.uiTheme = theme;
@@ -3003,14 +7520,262 @@ class SimulatorSmokeTest {
     LOG_INF("SMOKE", "Block font sizes: layout, cache, rendering and selection passed");
   }
 
+  void verifyCssPartialRetry() {
+    RenderLock lock;
+    struct Fingerprint {
+      size_t size;
+      uint64_t hash;
+    };
+    const auto fingerprint = [&](const std::string& path) {
+      FsFile file;
+      if (!Storage.openFileForRead("SMOKE", path, file)) fail("Could not open CSS retry cache: %s", path.c_str());
+      Fingerprint result{file.size(), 14695981039346656037ull};
+      uint8_t bytes[256];
+      int count = 0;
+      while ((count = file.read(bytes, sizeof(bytes))) > 0) result.hash = hashBytes(bytes, count, result.hash);
+      const bool readOk = count == 0 && file.close();
+      if (!readOk) fail("Could not read CSS retry cache: %s", path.c_str());
+      return result;
+    };
+    const char* bookPath = std::getenv("CROSSINK_SIMULATOR_SMOKE_BOOK");
+    if (!bookPath) fail("CSS retry smoke needs a book path");
+    const std::string cacheRoot = "/.crosspoint/css-retry-smoke";
+    std::string cachePath;
+    std::string cssCachePath;
+    std::string layoutPath;
+    Fingerprint partialCss{};
+    Fingerprint matchedLayout{};
+    {
+      Epub initial(bookPath, cacheRoot);
+      if (!initial.load(true, true, Epub::XLocationLoadMode::Skip))
+        fail("Could not prepare metadata for partial CSS retry smoke");
+      cachePath = initial.getCachePath();
+      cssCachePath = cachePath + "/css_rules.cache";
+      layoutPath = cachePath + "/layout/0/0-css-retry.bin";
+      const bool parsed = initial.ensureCssCache();
+      auto* css = initial.getCssParser();
+      if (!parsed || !css || css->inspectCache() != CssParser::CacheStatus::Partial)
+        fail("Missing stylesheet did not produce a usable partial cache");
+      if (!css->loadFromCache() || css->ruleCount() == 0)
+        fail("The partial stylesheet cache did not retain parsed rules");
+      css->clear();
+
+      auto spec = SETTINGS.readerRenderSpec(renderer.getScreenWidth() - 40, renderer.getScreenHeight() - 40);
+      spec.embeddedStyle = true;
+      Section section(initial, 0, renderer, "-css-retry");
+      if (!section.createSectionFile(spec) || !section.loadSectionFile(spec) || !section.pageCount)
+        fail("Could not build the layout matched to the partial stylesheet");
+      partialCss = fingerprint(cssCachePath);
+      matchedLayout = fingerprint(layoutPath);
+    }
+
+    {
+      Epub retry(bookPath, cacheRoot);
+      const bool opened = retry.load(false, false, Epub::XLocationLoadMode::Skip);
+      auto* css = retry.getCssParser();
+      if (!opened || !css || css->inspectCache() != CssParser::CacheStatus::Partial)
+        fail("Warm CSS completion retry did not leave its usable partial cache");
+      const auto cssAfterRetry = fingerprint(cssCachePath);
+      if (cssAfterRetry.size != partialCss.size || cssAfterRetry.hash != partialCss.hash)
+        fail("Failed CSS completion retry replaced the last good cache bytes");
+      const auto layoutAfterRetry = fingerprint(layoutPath);
+      if (layoutAfterRetry.size != matchedLayout.size || layoutAfterRetry.hash != matchedLayout.hash)
+        fail("Failed CSS completion retry replaced the layout matched to its cache");
+    }
+
+    const char* repairedBookPath = std::getenv("CROSSINK_SIMULATOR_SMOKE_CSS_RETRY_REPAIRED_BOOK");
+    if (!repairedBookPath) fail("CSS retry smoke needs its repaired EPUB fixture");
+    const std::string failedBookBackup = std::string(bookPath) + ".css-retry-backup";
+    if (!Storage.rename(bookPath, failedBookBackup.c_str())) fail("Could not stage the failed CSS EPUB source");
+    if (!Storage.rename(repairedBookPath, bookPath)) {
+      Storage.rename(failedBookBackup.c_str(), bookPath);
+      fail("Could not install the repaired CSS EPUB source");
+    }
+
+    {
+      Epub recovered(bookPath, cacheRoot);
+      if (!recovered.load(false, false, Epub::XLocationLoadMode::Skip))
+        fail("Repaired CSS completion retry failed to reopen the book");
+      auto* css = recovered.getCssParser();
+      if (!css || css->inspectCache() != CssParser::CacheStatus::Complete)
+        fail("Repaired CSS completion retry did not upgrade the cache");
+      const auto completeCss = fingerprint(cssCachePath);
+      if (completeCss.size == partialCss.size && completeCss.hash == partialCss.hash)
+        fail("Successful CSS completion retry did not replace the partial cache");
+      if (Storage.exists(layoutPath.c_str()))
+        fail("Successful CSS completion retry kept a layout matched to old rules");
+      auto spec = SETTINGS.readerRenderSpec(renderer.getScreenWidth() - 40, renderer.getScreenHeight() - 40);
+      spec.embeddedStyle = true;
+      Section section(recovered, 0, renderer, "-css-retry");
+      if (!section.createSectionFile(spec) || !section.loadSectionFile(spec) || !section.pageCount)
+        fail("Could not rebuild the section after CSS completion");
+    }
+    if (!Storage.remove(failedBookBackup.c_str())) fail("Could not clean up the failed CSS EPUB source");
+    LOG_INF("SMOKE", "Partial CSS retry preserved cache/layout bytes, then completed and rebuilt cleanly");
+  }
+
+  void verifyCssToggle() {
+    RenderLock lock;
+    const char* path = std::getenv("CROSSINK_SIMULATOR_SMOKE_BOOK");
+    constexpr char cache[] = "/.crosspoint/css-toggle-smoke";
+    float expectedProgress;
+    bool expectedLocations;
+    {
+      Epub baseline(path, cache);
+      if (!baseline.load(true, true)) fail("Could not load the cached progress baseline");
+      expectedProgress = baseline.calculateProgress(0, 0.5f);
+      expectedLocations = baseline.hasXLocations();
+    }
+    {
+      Epub progressBook(path, cache);
+      if (!progressBook.loadCachedProgressMetadata() || progressBook.getCssParser())
+        fail("Cached progress reader initialized CSS or could not load cached metadata");
+      if (progressBook.hasXLocations() != expectedLocations ||
+          progressBook.calculateProgress(0, 0.5f) != expectedProgress)
+        fail("Cached progress reader changed the saved percentage");
+    }
+    Epub book(path, cache);
+    if (!book.load(false, true, Epub::XLocationLoadMode::Skip))
+      fail("Could not open CSS-toggle fixture with styles skipped");
+    auto* css = book.getCssParser();
+    if (!css || css->hasCache()) fail("CSS-toggle fixture unexpectedly had a CSS cache after skip-loading");
+    const auto spineCount = book.getSpineItemsCount();
+    const auto firstSpineHref = spineCount ? book.getSpineItem(0).href : std::string{};
+    const auto metadataPath = book.getCachePath() + "/book.bin";
+    const auto metadataBackupPath = book.getCachePath() + "/book.bin.css-toggle-backup";
+    if (spineCount <= 0 || firstSpineHref.empty() || !Storage.rename(metadataPath.c_str(), metadataBackupPath.c_str()))
+      fail("Could not stage CSS-toggle metadata-cache preservation probe");
+    const bool cssBuilt = book.ensureCssCache();
+    const bool metadataRestored = Storage.rename(metadataBackupPath.c_str(), metadataPath.c_str());
+    if (!metadataRestored) fail("Could not restore CSS-toggle metadata cache after on-demand CSS creation");
+    if (!cssBuilt || !css->hasCache() || !css->loadFromCache()) fail("On-demand CSS cache creation or reload failed");
+    if (book.getSpineItemsCount() != spineCount || book.getSpineItem(0).href != firstSpineHref)
+      fail("On-demand CSS creation discarded the active in-memory spine metadata");
+
+    auto spec = SETTINGS.readerRenderSpec(renderer.getScreenWidth() - 40, renderer.getScreenHeight() - 40);
+    spec.embeddedStyle = true;
+    Section full(book, 0, renderer, "-css-toggle-full");
+    if (!full.createSectionFile(spec) || !full.loadSectionFile(spec) || !full.pageCount)
+      fail("Full section indexing failed after on-demand CSS creation");
+
+    Section incremental(book, 0, renderer, "-css-toggle-incremental");
+    if (!incremental.startBuild(spec) || !incremental.buildSomeMore(1))
+      fail("Incremental section indexing failed after on-demand CSS creation");
+    while (incremental.isBuilding())
+      if (!incremental.buildSomeMore(1)) fail("Incremental CSS-toggle build did not resume");
+    if (!incremental.loadSectionFile(spec) || incremental.pageCount != full.pageCount)
+      fail("Incremental CSS-toggle section did not match the full build");
+    LOG_INF("SMOKE", "CSS toggle loaded styles on demand and built full/incremental sections");
+  }
+
 #if CROSSINK_SCALABLE_FONTS
+  void verifyScalableDropCaps() {
+    const std::string htmlPath = "/scalable-drop-cap.xhtml";
+    if (!Storage.writeFile(htmlPath.c_str(),
+                           "<html><body><p><span style=\"float:left;font-size:2em\">R</span>"
+                           "eading should start with a sharp letter. This paragraph wraps alongside the opening "
+                           "letter for two lines before returning to the left margin.</p></body></html>"))
+      fail("Cannot write scalable drop-cap excerpt");
+
+    Epub book("/scalable-drop-cap.epub", "/.crosspoint");
+    CssParser css(book.getCachePath());
+    ensureScalableBuiltinFamily(renderer, CrossPointSettings::BITTER);
+    for (const uint8_t points : {14, 16, 22}) {
+      const int body = scalableBuiltinReaderFontId(CrossPointSettings::BITTER, points);
+      if (renderer.getFontPointSize(body) != points) fail("Bitter body font is unavailable at %u pt", unsigned(points));
+      const unsigned expected = points == 14 ? 42 : ScalableContentMaxPointSize;
+      unsigned caps = 0;
+      ChapterHtmlSlimParser parser(
+          book, htmlPath, renderer, body, 1.0f, false, false, CrossPointSettings::BOOK_STYLE,
+          renderer.getScreenWidth() - 40, renderer.getScreenHeight() - 40, false, false, false, 0,
+          [&](std::unique_ptr<Page> page, uint16_t, uint16_t, uint32_t, uint32_t) {
+            for (const auto& element : page->elements) {
+              if (element->getTag() != TAG_PageDropCap) continue;
+              const auto& cap = static_cast<const PageDropCap&>(*element);
+              if (std::strcmp(cap.getText(), "R") || cap.getFontSize() != expected)
+                fail("Bitter %u pt drop cap used a %u pt glyph, expected %u pt", unsigned(points),
+                     unsigned(cap.getFontSize()), expected);
+              ++caps;
+            }
+            renderer.setRenderMode(GfxRenderer::BW);
+            renderer.clearScreen();
+            page->renderText(renderer, body, 20, 20);
+            char name[32];
+            std::snprintf(name, sizeof(name), "bitter-drop-cap-%u-pt", unsigned(points));
+            captureStatusBarScreen(name);
+          },
+          true, "", "", 0, {}, nullptr, &css);
+      if (!parser.parseAndBuildPages() || caps != 1) fail("Expected one Bitter %u pt drop cap", unsigned(points));
+    }
+    LOG_INF("SMOKE", "Bitter drop caps use 42/44/44 pt glyphs at 14/16/22 pt body sizes");
+  }
+
   void verifyPublisherFonts() {
     RenderLock lock;
+    verifyScalableDropCaps();
     const auto savedMode = SETTINGS.publisherFonts;
     if (savedMode != static_cast<uint8_t>(PublisherFonts::Accents))
       fail("Fresh settings did not default to Ignore Body Font");
     Epub book(std::getenv("CROSSINK_SIMULATOR_SMOKE_BOOK"), "/.crosspoint");
     if (!book.load()) fail("Cannot open publisher-font fixture");
+    const auto publisherFontCachePath = book.getCachePath();
+    const auto cleanupPublisherFontCache = [&]() {
+      for (const auto& entry : Storage.listFiles(publisherFontCachePath.c_str(), 200)) {
+        const std::string name(entry.c_str());
+        if (name.rfind("publisher-font-", 0) == 0 || name.rfind(".publisher-font-", 0) == 0)
+          Storage.remove((publisherFontCachePath + "/" + name).c_str());
+      }
+    };
+    const auto publisherFontSlotExists = [&](const unsigned faceIndex) {
+      char name[48];
+      std::snprintf(name, sizeof(name), "/publisher-font-%u.", faceIndex);
+      const std::string prefix = name + 1;
+      for (const auto& entry : Storage.listFiles(publisherFontCachePath.c_str(), 200))
+        if (std::string(entry.c_str()).rfind(prefix, 0) == 0) return true;
+      return false;
+    };
+    const auto readPublisherMarker = [&](const std::string& path, std::array<uint8_t, 52>& bytes) {
+      HalFile marker;
+      if (!Storage.openFileForRead("SMOKE", path, marker)) return false;
+      const bool ok = marker.fileSize() == bytes.size() && marker.read(bytes.data(), bytes.size()) == bytes.size();
+      const bool closed = marker.close();
+      return ok && closed;
+    };
+    const auto hashPublisherSlot = [&](const std::string& path) {
+      HalFile font;
+      if (!Storage.openFileForRead("SMOKE", path, font)) return uint32_t{0};
+      uint8_t buffer[256];
+      uint32_t hash = 2166136261U;
+      bool readOk = true;
+      while (true) {
+        const int read = font.read(buffer, sizeof(buffer));
+        if (read < 0) {
+          readOk = false;
+          break;
+        }
+        if (read == 0) break;
+        for (int i = 0; i < read; ++i) hash = (hash ^ buffer[i]) * 16777619U;
+      }
+      const bool closed = font.close();
+      return readOk && closed ? hash : 0U;
+    };
+    const auto markerU32 = [](const uint8_t* bytes) {
+      return uint32_t(bytes[0]) | uint32_t(bytes[1]) << 8 | uint32_t(bytes[2]) << 16 | uint32_t(bytes[3]) << 24;
+    };
+    const auto damagePublisherMarker = [&](const std::string& path, std::array<uint8_t, 52>& bytes,
+                                           const size_t offset) {
+      bytes[offset] ^= 1;
+      uint32_t checksum = 2166136261U;
+      for (size_t i = 0; i < 48; ++i) checksum = (checksum ^ bytes[i]) * 16777619U;
+      for (size_t i = 0; i < 4; ++i) bytes[48 + i] = uint8_t(checksum >> (i * 8));
+      auto marker = Storage.open(path.c_str(), O_WRONLY | O_TRUNC);
+      if (!marker) return false;
+      const bool written = marker.write(bytes.data(), bytes.size()) == bytes.size();
+      const bool synced = marker.sync();
+      const bool closed = marker.close();
+      return written && synced && closed;
+    };
+    cleanupPublisherFontCache();
     const auto settingsPath = book.getCachePath() + "/reader_settings.bin";
     uint8_t record[160]{};
     record[0] = 13;
@@ -3037,20 +7802,58 @@ class SimulatorSmokeTest {
         (legacy.readerSettingsOverrideMask & (1U << 21)))
       fail("Publisher mode broke version 12 inheritance");
     Storage.remove(settingsPath.c_str());
+    // Heading/root fonts and inline overrides must not be mistaken for body prose.
+    auto* bodyCss = book.getCssParser();
+    if (!bodyCss || !bodyCss->loadFromCache()) fail("Cannot load body-font probe CSS");
+    const auto probePath = book.getCachePath() + "/body-font-probe.xhtml";
+    for (const auto html :
+         {"<html><body style=\"font-family:'Publisher Accent'\"><h1>Decorative title</h1>"
+          "<p style=\"font-family:'Publisher Body'\">Ordinary paragraph body text.</p></body></html>",
+          "<html><body><h1 style=\"font-family:'Publisher Accent'\">Decorative title</h1>"
+          "<p><span style=\"font-family:'Publisher Body'\">Ordinary paragraph body text.</span></p></body></html>",
+          "<html><body><div style=\"font-family:'Publisher Body'\">Ordinary body text without a p tag.</div>"
+          "</body></html>"}) {
+      if (!Storage.writeFile(probePath.c_str(), html) ||
+          ChapterHtmlSlimParser::publisherBodyFontFamily(probePath, *bodyCss) !=
+              CssParser::hashFontFamily("Publisher Body"))
+        fail("Body probe selected a decorative font");
+    }
+    for (const auto html :
+         {"<html><body><h1 style=\"font-family:'Publisher Accent'\">Decorative title</h1>"
+          "<p style=\"font-family:serif\">Ordinary reader-font body text.</p></body></html>",
+          "<html><body style=\"font-family:'Publisher Accent'\"><h1>Heading only</h1></body></html>"}) {
+      if (!Storage.writeFile(probePath.c_str(), html) ||
+          ChapterHtmlSlimParser::publisherBodyFontFamily(probePath, *bodyCss) != 0)
+        fail("Body probe invented a publisher body font");
+    }
+    Storage.remove(probePath.c_str());
+    bodyCss->clear();
     const int readerFont = sdFontSystem.ensureBuiltInReaderFont(renderer);
+    bool publisherCacheIntegrityTested = false;
     for (const auto orientation : {GfxRenderer::Portrait, GfxRenderer::LandscapeClockwise}) {
       renderer.setOrientation(orientation);
       for (uint8_t mode = 0; mode < 3; ++mode) {
         SETTINGS.publisherFonts = mode;
         bookFontSystem.close();
-        for (unsigned i = 0; i < 32; ++i)
-          Storage.remove((book.getCachePath() + "/publisher-font-" + std::to_string(i)).c_str());
         bookFontSystem.ensure(book, renderer, mode != 0);
         if (bookFontSystem.requestedFaces()) fail("Opening book eagerly requested fonts");
+        if (mode == 2) {
+          const auto bodyFamily = CssParser::hashFontFamily("Publisher Body");
+          const size_t before = renderer.getFontMap().size();
+          const int firstSize = bookFontSystem.resolve(bodyFamily, 18);
+          if (!firstSize || renderer.getFontMap().size() != before + 1 ||
+              bookFontSystem.resolve(bodyFamily, 18) != firstSize || renderer.getFontMap().size() != before + 1 ||
+              !bookFontSystem.resolve(bodyFamily, 22) || renderer.getFontMap().size() != before + 2)
+            fail("Publisher fonts registered unused sizes eagerly or duplicated a size");
+          LOG_INF("SMOKE", "Publisher live size registrations: 2 requested sizes -> 2 renderer entries");
+        }
         auto spec = SETTINGS.readerRenderSpec(renderer.getScreenWidth() - 40, renderer.getScreenHeight() - 40);
         spec.publisherFontSignature = mode ? bookFontSystem.signature() : 0;
         Section section(book, 0, renderer, "-publisher-smoke");
         if (!section.createSectionFile(spec) || !section.loadSectionFile(spec)) fail("Publisher layout/cache failed");
+        if (!ReaderDrawerLayoutSmokeTest::verifyPublisherBodyFont(
+                lock, book, section, mode, [&](const std::string& name) { captureStatusBarScreen(name.c_str()); }))
+          fail("Publisher body font name, disabled row or reader fallback failed");
         bool publisherWord = false, readerWord = false;
         for (uint16_t index = 0; index < section.pageCount; ++index) {
           section.currentPage = index;
@@ -3078,14 +7881,163 @@ class SimulatorSmokeTest {
         if (mode == 0 && (publisherWord || !readerWord)) fail("Off changed the reader font");
         if (mode == 1 && (!publisherWord || !readerWord)) fail("Ignore Body Font did not retain the reader body font");
         if (mode == 2 && (!publisherWord || readerWord)) fail("All Text did not use publisher fonts");
-        if (mode == 1 && Storage.exists((book.getCachePath() + "/publisher-font-0").c_str()))
+        if (mode == 1 && bookFontSystem.hasLoadedFamily(CssParser::hashFontFamily("Publisher Body")))
           fail("Ignore Body Font extracted the ignored body face");
+        if (mode == 2) {
+          Section incremental(book, 0, renderer, "-publisher-body-incremental");
+          if (!incremental.startBuild(spec) || !incremental.buildSomeMore(1) ||
+              incremental.publisherBodyFontFamily() != CssParser::hashFontFamily("Publisher Body"))
+            fail("Incremental body font probe failed");
+          while (incremental.isBuilding()) {
+            if (!incremental.buildSomeMore(1)) fail("Body font probe prevented incremental build resume");
+          }
+          if (!incremental.loadSectionFile(spec) || incremental.pageCount != section.pageCount)
+            fail("Body font probe changed incremental pages");
+        }
         const uint32_t requested = bookFontSystem.requestedFaces();
+        std::array<std::array<uint8_t, 52>, 2> bodyMarkerBefore{};
+        std::array<bool, 2> hasBodyMarkerBefore{};
+        if (mode == 2) {
+          for (size_t slotIndex = 0; slotIndex < 2; ++slotIndex) {
+            const char slot = slotIndex == 0 ? 'a' : 'b';
+            const auto markerPath = book.getCachePath() + "/publisher-font-0." + slot + ".meta";
+            hasBodyMarkerBefore[slotIndex] = readPublisherMarker(markerPath, bodyMarkerBefore[slotIndex]);
+          }
+          if (!hasBodyMarkerBefore[0] && !hasBodyMarkerBefore[1])
+            fail("Publisher font extraction did not publish a verified cache marker");
+        }
         bookFontSystem.close();
         bookFontSystem.ensure(book, renderer, mode != 0);
+        const size_t rendererFontsBeforeRestore = renderer.getFontMap().size();
         if (bookFontSystem.requestedFaces() || !section.loadSectionFile(spec) ||
             bookFontSystem.requestedFaces() != requested)
           fail("Publisher cache did not restore its demanded families");
+        if (mode == 2) {
+          if (renderer.getFontMap().size() != rendererFontsBeforeRestore)
+            fail("Publisher section replay eagerly registered sizes before page rendering");
+          LOG_INF("SMOKE", "Publisher section-cache replay restored families with 0 eager size entries");
+
+          // Cache replay marks the historical family representative but must
+          // not claim a point-size ID occupied by an unrelated font.
+          const auto bodyFamily = CssParser::hashFontFamily("Publisher Body");
+          const auto rendererReaderFont = renderer.getFontMap().find(readerFont);
+          if (rendererReaderFont == renderer.getFontMap().end()) fail("Reader font missing for collision probe");
+          uint8_t collisionPoints = 0;
+          int collisionId = 0;
+          for (uint8_t points = ScalableContentMinPointSize; points <= ScalableContentMaxPointSize; ++points) {
+            collisionId = static_cast<int>((bodyFamily * 16777619U ^ points ^ 0x424b4600U) | 0x80000000U);
+            if (!renderer.getFontMap().count(collisionId)) {
+              collisionPoints = points;
+              break;
+            }
+          }
+          if (!collisionPoints) fail("Could not reserve an ID for the publisher font collision probe");
+          renderer.insertFont(collisionId, rendererReaderFont->second);
+          if (bookFontSystem.resolve(bodyFamily, collisionPoints) != 0)
+            fail("Publisher font ID collision returned the other font instead of falling back");
+          renderer.removeFont(collisionId);
+
+          bool restoredBody = false, restoredAccent = false, restoredHeadingStyle = false;
+          const auto accentFamily = CssParser::hashFontFamily("Publisher Accent");
+          section.currentPage = 0;
+          const auto cachedPage = section.loadPageFromSectionFile();
+          if (!cachedPage) fail("Could not reopen a publisher page after cache replay");
+          for (const auto& element : cachedPage->elements) {
+            if (element->getTag() != TAG_PageLine) continue;
+            const auto& text = *static_cast<const PageLine&>(*element).getBlock();
+            for (uint16_t word = 0; word < text.wordCount(); ++word) {
+              const char* content = text.wordText(word);
+              if (std::strcmp(content, "stays") == 0 || std::strcmp(content, "phrase") == 0 ||
+                  std::strcmp(content, "Publisher") == 0) {
+                const int id = text.wordFontId(renderer, readerFont, word);
+                uint8_t points = text.wordFontSize(word);
+                if (!points) points = renderer.getFontPointSize(text.resolvedFontId(renderer, readerFont));
+                const uint8_t resolvedPoints = renderer.getFontPointSize(id);
+                if (!points || resolvedPoints != points) {
+                  LOG_ERR("SMOKE", "Cached publisher word '%s': stored=%u reader=%u resolved=%u id=%d", content,
+                          unsigned(text.wordFontSize(word)),
+                          unsigned(renderer.getFontPointSize(text.resolvedFontId(renderer, readerFont))),
+                          unsigned(resolvedPoints), id);
+                  fail("Publisher cache replay lost a word's requested point size");
+                }
+                if (std::strcmp(content, "stays") == 0)
+                  restoredBody = id == bookFontSystem.resolve(bodyFamily, points);
+                else {
+                  restoredAccent = id == bookFontSystem.resolve(accentFamily, points);
+                  restoredHeadingStyle |=
+                      std::strcmp(content, "Publisher") == 0 && (text.wordStyle(word) & EpdFontFamily::BOLD);
+                }
+              }
+            }
+          }
+          if (!restoredBody || !restoredAccent || !restoredHeadingStyle)
+            fail("Publisher cache replay did not preserve body/accent families or heading style");
+          const size_t replaySizes = renderer.getFontMap().size() - rendererFontsBeforeRestore;
+          constexpr size_t AllPublisherSizes = (ScalableContentMaxPointSize - ScalableContentMinPointSize + 1) * 2;
+          if (!replaySizes || replaySizes >= AllPublisherSizes)
+            fail("Publisher page replay did not register only the sizes it used");
+          LOG_INF("SMOKE", "Publisher page replay registered %u on-demand size entries for body/accent text",
+                  unsigned(replaySizes));
+          bool unchanged = false;
+          for (size_t slotIndex = 0; slotIndex < 2; ++slotIndex) {
+            if (!hasBodyMarkerBefore[slotIndex]) continue;
+            const char slot = slotIndex == 0 ? 'a' : 'b';
+            const auto markerPath = book.getCachePath() + "/publisher-font-0." + slot + ".meta";
+            std::array<uint8_t, 52> after{};
+            if (readPublisherMarker(markerPath, after) && after == bodyMarkerBefore[slotIndex])
+              unchanged = true;
+            else
+              fail("Warm publisher-font restore changed its cache marker");
+          }
+          if (!unchanged) fail("Warm publisher-font restore repeated extraction instead of reusing its cache");
+          if (!publisherCacheIntegrityTested) {
+            size_t damagedSlot = 0;
+            if (!hasBodyMarkerBefore[0] || (hasBodyMarkerBefore[1] && markerU32(bodyMarkerBefore[1].data() + 28) >
+                                                                          markerU32(bodyMarkerBefore[0].data() + 28)))
+              damagedSlot = 1;
+            const char damagedName = damagedSlot == 0 ? 'a' : 'b';
+            auto damaged = bodyMarkerBefore[damagedSlot];
+            const uint32_t originalCrc = markerU32(damaged.data() + 8);
+            const uint32_t originalSequence = markerU32(damaged.data() + 28);
+            const auto damagedPath = book.getCachePath() + "/publisher-font-0." + damagedName + ".meta";
+            if (!damagePublisherMarker(damagedPath, damaged, 20)) fail("Could not damage publisher font marker");
+
+            bookFontSystem.close();
+            bookFontSystem.ensure(book, renderer, true);
+            const auto bodyFamily = CssParser::hashFontFamily("Publisher Body");
+            if (!bookFontSystem.resolve(bodyFamily, 18)) fail("Damaged publisher font cache was not rebuilt");
+            const size_t rebuiltSlot = 1 - damagedSlot;
+            const char rebuiltName = rebuiltSlot == 0 ? 'a' : 'b';
+            const auto rebuiltPath = book.getCachePath() + "/publisher-font-0." + rebuiltName + ".meta";
+            std::array<uint8_t, 52> rebuilt{};
+            if (!readPublisherMarker(rebuiltPath, rebuilt) || markerU32(rebuilt.data() + 8) != originalCrc ||
+                markerU32(rebuilt.data() + 28) <= originalSequence)
+              fail("Damaged publisher font cache did not rebuild into the spare slot");
+
+            // Damage both cached identities while leaving the font files
+            // intact. Neither marker may be trusted, so rebuild into the older
+            // slot only after parsing and fingerprinting a fresh extraction.
+            auto changedIdentity = rebuilt;
+            const uint32_t rebuiltSequence = markerU32(rebuilt.data() + 28);
+            if (!damagePublisherMarker(rebuiltPath, changedIdentity, 8))
+              fail("Could not change publisher font cache identity");
+            std::array<uint8_t, 52> fallbackIdentity{};
+            if (!readPublisherMarker(damagedPath, fallbackIdentity) ||
+                !damagePublisherMarker(damagedPath, fallbackIdentity, 8))
+              fail("Could not change publisher font fallback identity");
+            bookFontSystem.close();
+            bookFontSystem.ensure(book, renderer, true);
+            if (!bookFontSystem.resolve(bodyFamily, 18)) fail("Changed publisher font cache was not rejected");
+            const char replacedName = damagedName;
+            const auto replacedPath = book.getCachePath() + "/publisher-font-0." + replacedName + ".meta";
+            std::array<uint8_t, 52> repairedIdentity{};
+            if (!readPublisherMarker(replacedPath, repairedIdentity) ||
+                markerU32(repairedIdentity.data() + 8) != originalCrc ||
+                markerU32(repairedIdentity.data() + 28) <= rebuiltSequence)
+              fail("Changed publisher font identity did not rebuild its cache");
+            publisherCacheIntegrityTested = true;
+          }
+        }
         auto changed = spec;
         changed.publisherFontSignature ^= 1;
         if (section.loadSectionFile(changed)) fail("Publisher font identity did not invalidate section cache");
@@ -3093,19 +8045,119 @@ class SimulatorSmokeTest {
     }
     bookFontSystem.close();
     SETTINGS.publisherFonts = 1;
-    for (unsigned i = 0; i < 32; ++i)
-      Storage.remove((book.getCachePath() + "/publisher-font-" + std::to_string(i)).c_str());
     if (!EpubReaderActivity::drawCurrentPageToBuffer(book.getPath(), renderer))
       fail("Publisher sleep-page reconstruction failed");
     bool extracted = false;
-    for (unsigned i = 1; i < 32; ++i)
-      extracted |= Storage.exists((book.getCachePath() + "/publisher-font-" + std::to_string(i)).c_str());
+    for (unsigned i = 1; i < 32; ++i) extracted |= publisherFontSlotExists(i);
     if (!extracted || bookFontSystem.signature() || bookFontSystem.requestedFaces())
       fail("Sleep reconstruction did not load and release publisher fonts");
     const auto sleepPageHash = hashBytes(renderer.getFrameBuffer(), renderer.getBufferSize());
     if (!EpubReaderActivity::drawCurrentPageToBuffer(book.getPath(), renderer) ||
         sleepPageHash != hashBytes(renderer.getFrameBuffer(), renderer.getBufferSize()))
       fail("Publisher sleep page changed when reopening its cache");
+    if (const char* keyChangeBook = std::getenv("CROSSINK_SIMULATOR_SMOKE_ADOBE_KEY_CHANGE_BOOK")) {
+      // The host runner verifies these archives contain identical body-font
+      // ZIP bytes and sizes but a different package UUID. Replace the same
+      // mounted path so its existing cache directory is reused.
+      std::array<bool, 2> priorSlotPresent{};
+      std::array<std::array<uint8_t, 52>, 2> priorMarkers{};
+      std::array<uint32_t, 2> priorFontHashes{};
+      for (size_t slot = 0; slot < 2; ++slot) {
+        const char suffix = slot == 0 ? 'a' : 'b';
+        const auto slotBase = book.getCachePath() + "/publisher-font-0." + suffix;
+        priorSlotPresent[slot] = readPublisherMarker(slotBase + ".meta", priorMarkers[slot]);
+        if (priorSlotPresent[slot]) priorFontHashes[slot] = hashPublisherSlot(slotBase);
+        if (priorSlotPresent[slot] && !priorFontHashes[slot])
+          fail("Could not snapshot the valid publisher-font cache before the Adobe-key change");
+      }
+      if (!priorSlotPresent[0] && !priorSlotPresent[1]) fail("No valid publisher-font cache before Adobe-key change");
+      bookFontSystem.close();
+      const std::string mountedBookPath = "fs_" + book.getPath();
+      std::error_code copyError;
+      std::filesystem::copy_file(keyChangeBook, mountedBookPath, std::filesystem::copy_options::overwrite_existing,
+                                 copyError);
+      if (copyError) fail("Could not install Adobe key-change fixture");
+      Epub changedBook(book.getPath(), "/.crosspoint");
+      if (!changedBook.load()) fail("Could not load Adobe key-change fixture at the existing path");
+      bookFontSystem.ensure(changedBook, renderer, true);
+      const auto bodyFamily = CssParser::hashFontFamily("Publisher Body");
+      if (bookFontSystem.resolve(bodyFamily, 18) || bookFontSystem.hasLoadedFamily(bodyFamily))
+        fail("Publisher font cache ignored a changed Adobe key for an identical ZIP member");
+      for (size_t slot = 0; slot < 2; ++slot) {
+        if (!priorSlotPresent[slot]) continue;
+        const char suffix = slot == 0 ? 'a' : 'b';
+        const auto slotBase = changedBook.getCachePath() + "/publisher-font-0." + suffix;
+        std::array<uint8_t, 52> markerAfter{};
+        if (!readPublisherMarker(slotBase + ".meta", markerAfter) || markerAfter != priorMarkers[slot] ||
+            hashPublisherSlot(slotBase) != priorFontHashes[slot])
+          fail("Failed extraction after Adobe-key change damaged the last valid publisher-font cache");
+      }
+      LOG_INF("SMOKE", "Adobe key change rejected cached font for unchanged ZIP member");
+      bookFontSystem.close();
+    }
+    const char* recoveryInitialBook = std::getenv("CROSSINK_SIMULATOR_SMOKE_PUBLISHER_RECOVERY_INITIAL_BOOK");
+    const char* recoveryBook = std::getenv("CROSSINK_SIMULATOR_SMOKE_PUBLISHER_RECOVERY_BOOK");
+    if (bool(recoveryInitialBook) != bool(recoveryBook)) fail("Publisher recovery fixtures were incomplete");
+    if (recoveryInitialBook) {
+      constexpr const char* RecoveryBookPath = "/books/publisher-font-recovery.epub";
+      const std::string mountedRecoveryBook = "fs_" + std::string(RecoveryBookPath);
+      const auto installRecoveryBook = [&](const char* source) {
+        std::error_code copyError;
+        std::filesystem::copy_file(source, mountedRecoveryBook, std::filesystem::copy_options::overwrite_existing,
+                                   copyError);
+        return !copyError;
+      };
+      if (!installRecoveryBook(recoveryInitialBook)) fail("Could not install bold-only publisher recovery book");
+      SETTINGS.publisherFonts = static_cast<uint8_t>(PublisherFonts::All);
+      {
+        Epub initialBook(RecoveryBookPath, "/.crosspoint");
+        if (!initialBook.load()) fail("Could not open bold-only publisher recovery book");
+        bookFontSystem.close();
+        bookFontSystem.ensure(initialBook, renderer, true);
+        const auto bodyFamily = CssParser::hashFontFamily("Publisher Body");
+        auto recoverySpec = SETTINGS.readerRenderSpec(renderer.getScreenWidth() - 40, renderer.getScreenHeight() - 40);
+        recoverySpec.publisherFontSignature = bookFontSystem.signature();
+        Section initialSection(initialBook, 0, renderer, "-publisher-recovery");
+        if (!initialSection.createSectionFile(recoverySpec) || !initialSection.loadSectionFile(recoverySpec))
+          fail("Could not build initial bold-only publisher section");
+        const uint32_t initiallyLoaded = bookFontSystem.loadedFaces();
+        if ((initiallyLoaded & 1U) || !(initiallyLoaded & 2U) || !bookFontSystem.resolve(bodyFamily, 18))
+          fail("Initial publisher recovery did not use the available bold face");
+        bookFontSystem.close();
+      }
+
+      if (!installRecoveryBook(recoveryBook)) fail("Could not install repaired publisher recovery book");
+      {
+        Epub repairedBook(RecoveryBookPath, "/.crosspoint");
+        if (!repairedBook.load()) fail("Could not open repaired publisher recovery book");
+        bookFontSystem.close();
+        bookFontSystem.ensure(repairedBook, renderer, true);
+        const auto bodyFamily = CssParser::hashFontFamily("Publisher Body");
+        auto recoverySpec = SETTINGS.readerRenderSpec(renderer.getScreenWidth() - 40, renderer.getScreenHeight() - 40);
+        recoverySpec.publisherFontSignature = bookFontSystem.signature();
+        Section repairedSection(repairedBook, 0, renderer, "-publisher-recovery");
+        if (repairedSection.loadSectionFile(recoverySpec))
+          fail("Changed regular face unexpectedly reused the bold-only section signature");
+        if (!repairedSection.createSectionFile(recoverySpec) || !repairedSection.loadSectionFile(recoverySpec))
+          fail("Could not rebuild the section after regular publisher face recovery");
+        const uint32_t repairedLoaded = bookFontSystem.loadedFaces();
+        if (!(repairedLoaded & 1U) || !(repairedLoaded & 2U) || !bookFontSystem.resolve(bodyFamily, 18))
+          fail("Rebuilt publisher section did not admit both recovered body styles");
+
+        bookFontSystem.close();
+        bookFontSystem.ensure(repairedBook, renderer, true);
+        const size_t fontsBeforeReplay = renderer.getFontMap().size();
+        Section warmSection(repairedBook, 0, renderer, "-publisher-recovery");
+        if (!warmSection.loadSectionFile(recoverySpec))
+          fail("Repaired publisher section signature was not reusable on the next open");
+        if (renderer.getFontMap().size() != fontsBeforeReplay)
+          fail("Repaired publisher cache replay eagerly registered point sizes");
+        LOG_INF("SMOKE", "Publisher recovery rebuilt once from bold-only to regular; next cache replay passed");
+        bookFontSystem.close();
+      }
+      SETTINGS.publisherFonts = static_cast<uint8_t>(PublisherFonts::Accents);
+    }
+    cleanupPublisherFontCache();
     const auto globalRows = buildReaderSettingsParentList(getSettingsList());
     if (std::any_of(globalRows.begin(), globalRows.end(),
                     [](const auto& row) { return row.valuePtr == &CrossPointSettings::publisherFonts; }))
@@ -3209,6 +8261,8 @@ class SimulatorSmokeTest {
 
   void verifyBitmapBook(const int fontId, const char* label) {
     if (!std::getenv("CROSSINK_SIMULATOR_SMOKE_FONT_SIZE_BOOK")) return;
+    const char* initial = std::getenv("CROSSINK_SIMULATOR_SMOKE_FONT_SIZE_INITIAL");
+    if (!initial) initial = "R";
     RenderLock lock;
     Epub book(std::getenv("CROSSINK_SIMULATOR_SMOKE_BOOK"), "/.crosspoint");
     if (!book.load()) fail("Cannot load supplied font-size book");
@@ -3230,7 +8284,7 @@ class SimulatorSmokeTest {
           for (const auto& element : page->elements) {
             if (element->getTag() == TAG_PageDropCap) {
               const auto& cap = static_cast<const PageDropCap&>(*element);
-              if (std::strcmp(cap.getText(), "R")) fail("Opening drop cap lost its letter");
+              if (std::strcmp(cap.getText(), initial)) fail("Opening drop cap lost its letter");
               ++dropCaps;
             }
           }
@@ -3257,6 +8311,195 @@ class SimulatorSmokeTest {
             pages);
   }
 
+  void verifyCpfontHeadingSizes(const char* family) {
+    RenderLock lock;
+    const std::string cssPath = "/cpfont-headings.css";
+    if (!Storage.writeFile(cssPath.c_str(), "h1 { font-size: 1.33em; } h2 { font-size: 1.17em; }"))
+      fail("Cannot write heading stylesheet");
+    CssParser css("/.crosspoint");
+    FsFile file;
+    if (!Storage.openFileForRead("SMOKE", cssPath, file) || !css.loadFromStream(file))
+      fail("Cannot parse heading stylesheet");
+    file.close();
+    if (!css.saveToCache()) fail("Cannot cache heading stylesheet");
+    css.clear();
+    sdFontSystem.setContentSizeScales(css.contentFontSizeScales());
+    SETTINGS.readerFontPointSize = 10;
+    sdFontSystem.ensureLoaded(renderer);
+    const int body = SETTINGS.getReaderFontId();
+    if (renderer.getFontPointSize(body) != 10 || renderer.getFontPointSize(renderer.getFontIdForSize(body, 13)) != 13 ||
+        renderer.getFontPointSize(renderer.getFontIdForSize(body, 12)) != 12)
+      fail("Publisher heading sizes did not match the stylesheet");
+#if !CROSSINK_SCALABLE_FONTS
+    // The fixture has larger sizes available on SD. The heading IDs must
+    // resolve for measurement and drawing without registering those files.
+    if (renderer.getSdCardFonts().size() != 1 || !renderer.isSdCardFont(renderer.getFontIdForSize(body, 13)))
+      fail("Publisher heading did not reuse the loaded SD font");
+#endif
+    const std::string htmlPath = "/cpfont-headings.xhtml";
+    if (!Storage.writeFile(htmlPath.c_str(),
+                           "<html><body><h1>Chapter Length</h1>"
+                           "<h2>Among Oddly Engineered Audio</h2><p>Body text at ten points.</p></body></html>"))
+      fail("Cannot write heading excerpt");
+    Epub book("/cpfont-headings.epub", "/.crosspoint");
+    if (!css.loadFromCache()) fail("Cannot load heading CSS");
+    unsigned headings = 0;
+    ChapterHtmlSlimParser parser(
+        book, htmlPath, renderer, body, 1.0f, false, false, 1, 400, 700, false, false, false, 0,
+        [&](std::unique_ptr<Page> page, uint16_t, uint16_t, uint32_t, uint32_t) {
+          for (const auto& element : page->elements) {
+            if (element->getTag() != TAG_PageLine) continue;
+            const auto& block = *static_cast<const PageLine&>(*element).getBlock();
+            if (!block.wordCount()) continue;
+            const char* word = block.wordText(0);
+            const unsigned size = !std::strcmp(word, "Chapter") ? 13 : !std::strcmp(word, "Among") ? 12 : 10;
+            if (block.getBlockStyle().fontSize != size) fail("Heading layout used the wrong size");
+            if (size != 10) ++headings;
+          }
+          renderer.setRenderMode(GfxRenderer::BW);
+          renderer.clearScreen();
+          page->renderText(renderer, body, 20, 20);
+          captureStatusBarScreen("cpfont-publisher-headings");
+        },
+        true, "", "", 0, {}, nullptr, &css);
+    if (!parser.parseAndBuildPages() || headings != 2) fail("Publisher heading excerpt did not render");
+    css.clear();
+    sdFontSystem.releaseLoadedFont(renderer);
+    sdFontSystem.ensureLoaded(renderer);
+    if (SETTINGS.getReaderFontId() != body) fail("Heading-size identity changed on reload");
+    const auto dictionary = sdFontSystem.activateDictionaryFont(renderer, family, 8);
+    if (!dictionary.usingDictionaryFont || sdFontSystem.restoreReaderFont(renderer) != body)
+      fail("Dictionary return lost the publisher heading sizes");
+    SETTINGS.readerFontPointSize = 12;
+    sdFontSystem.ensureLoaded(renderer);
+    const int resized = SETTINGS.getReaderFontId();
+    if (renderer.getFontPointSize(renderer.getFontIdForSize(resized, 16)) != 16 ||
+        renderer.getFontPointSize(renderer.getFontIdForSize(resized, 14)) != 14)
+      fail("Heading targets did not follow the new body size");
+    sdFontSystem.setContentSizeScales({512, 192});
+    sdFontSystem.ensureLoaded(renderer);
+    LOG_INF("SMOKE", "Publisher cpfont headings: sizes, layout, reload, dictionary and resize passed");
+  }
+
+  void verifyFontCacheIdentity() {
+    RenderLock lock;
+    const char* family = std::getenv("CROSSINK_SIMULATOR_SMOKE_FONT_FAMILY");
+    Epub book(std::getenv("CROSSINK_SIMULATOR_SMOKE_BOOK"), "/.crosspoint");
+    if (!family || !book.load() || book.getSpineItemsCount() == 0) fail("Font identity fixtures unavailable");
+    std::snprintf(SETTINGS.sdFontFamilyName, sizeof(SETTINGS.sdFontFamilyName), "%s", family);
+    SETTINGS.readerFontPointSize = 17;
+    sdFontSystem.setContentSizeScales({512, 192});
+    sdFontSystem.ensureLoaded(renderer);
+    const int original = SETTINGS.getReaderFontId();
+    if (!renderer.isSdCardFont(original) || renderer.getFontPointSize(original) != 17 ||
+        renderer.getFontPointSize(renderer.getFontIdForSize(original, 14)) != 14 ||
+        renderer.getFontPointSize(renderer.getFontIdForSize(original, 21)) != 21)
+      fail("Font identity requires installed bitmap sizes 14, 17 and 21");
+    auto spec = SETTINGS.readerRenderSpec(renderer.getScreenWidth() - 40, renderer.getScreenHeight() - 40);
+    spec.fontId = original;
+    Section section(book, std::min(4, book.getSpineItemsCount() - 1), renderer, "-font-identity-smoke");
+    if (!section.createSectionFile(spec) || !section.loadSectionFile(spec)) fail("Cannot create font identity cache");
+    renderer.ensureSdCardFontReady(original, "Cache identity probe", 0x01);
+    for (unsigned pass = 0; pass < 4; ++pass) {
+      // At 17pt both policies choose 14/21pt, in opposite admission order.
+      sdFontSystem.releaseRegistry();
+      sdFontSystem.setContentSizeScales(pass % 2 ? std::array<uint16_t, 2>{512, 192}
+                                                 : std::array<uint16_t, 2>{192, 363});
+      sdFontSystem.ensureLoaded(renderer);
+      const int current = SETTINGS.getReaderFontId();
+      if (current != original || !renderer.getSdCardFonts().at(current)->hasAdvanceTable())
+        fail("Equivalent size hints reloaded the active font or changed its identity");
+      spec.fontId = current;
+      if (!section.loadSectionFile(spec)) fail("Equivalent size hints rejected cached pages");
+    }
+    // A genuinely different font-size set must still invalidate the layout.
+    sdFontSystem.setContentSizeScales({256, 256});
+    sdFontSystem.ensureLoaded(renderer);
+    spec.fontId = SETTINGS.getReaderFontId();
+    if (spec.fontId == original || section.loadSectionFile(spec)) fail("Changed size set reused stale layout");
+    sdFontSystem.setContentSizeScales({192, 363});
+    sdFontSystem.ensureLoaded(renderer);
+    spec.fontId = SETTINGS.getReaderFontId();
+    if (spec.fontId != original) fail("Restored font set lost its cache identity");
+    // Section removes an incompatible file when rejecting the changed set.
+    if (!section.createSectionFile(spec) || !section.loadSectionFile(spec)) fail("Cannot rebuild restored font cache");
+    renderer.ensureSdCardFontReady(original, "Cache identity probe", 0x01);
+    sdFontSystem.markRegistryDirty();
+    sdFontSystem.ensureLoaded(renderer);
+    if (SETTINGS.getReaderFontId() != original || renderer.getSdCardFonts().at(original)->hasAdvanceTable())
+      fail("Font file invalidation did not force reload");
+    LOG_INF("SMOKE", "Font identity: equivalent requests reuse fonts/pages; changed sets and files reload");
+  }
+
+#if !CROSSINK_SCALABLE_FONTS
+  void verifyEnlargedRuledHeading(const int bodyFont, const char* captureName) {
+    RenderLock lock;
+    const std::string path = "/ruled-font-size.xhtml";
+    if (!Storage.writeFile(path.c_str(),
+                           "<html><body><p>Heading control</p>"
+                           "<h2 style=\"font-size:1.45em; margin:0\">Heading</h2>"
+                           "<p>Next paragraph</p></body></html>"))
+      fail("Cannot write ruled heading fixture");
+    Epub book("/ruled-font-size.epub", "/.crosspoint");
+    CssParser css("/.crosspoint/ruled-font-size");
+    unsigned rows = 0;
+    const int width = renderer.getScreenWidth() - 40;
+    const int height = renderer.getScreenHeight() - 40;
+    ChapterHtmlSlimParser parser(
+        book, path, renderer, bodyFont, 1.0f, false, false, 1, width, height, false, false, false, 0,
+        [&](std::unique_ptr<Page> page, uint16_t, uint16_t, uint32_t, uint32_t) {
+          constexpr const char* pagePath = "/ruled-font-page";
+          FsFile file;
+          if (!Storage.openFileForWrite("SMOKE", pagePath, file) || !page->serialize(file))
+            fail("Cannot save ruled heading page");
+          file.close();
+          if (!Storage.openFileForRead("SMOKE", pagePath, file)) fail("Cannot read ruled heading page");
+          auto restored = Page::deserialize(file);
+          file.close();
+          if (!restored) fail("Cannot restore ruled heading page");
+
+          renderer.setRenderMode(GfxRenderer::BW);
+          renderer.clearScreen();
+          restored->renderText(renderer, bodyFont, 20, 20);
+          int previousBottom = 0;
+          int bodyInkHeight = 0;
+          for (const auto& element : restored->elements) {
+            if (element->getTag() != TAG_PageLine) continue;
+            const auto& line = static_cast<const PageLine&>(*element);
+            const auto& block = *line.getBlock();
+            const auto& style = block.getBlockStyle();
+            const int rowTop = line.yPos - style.ruledTextOffset;
+            const int rowBottom = rowTop + style.lineHeight;
+            const int font = block.resolvedFontId(renderer, bodyFont);
+            const unsigned expected = rows == 1 ? 23 : 16;
+            if (renderer.getFontPointSize(font) != expected || rowTop < previousBottom || rowBottom > height)
+              fail("%s row %u (%s): %u pt, expected %u pt, row [%d, %d), previous bottom %d, viewport %d", captureName,
+                   rows, block.wordText(0), unsigned(renderer.getFontPointSize(font)), expected, rowTop, rowBottom,
+                   previousBottom, height);
+            const int x = line.xPos + block.wordXpos(0) + 20;
+            const int y = rowTop + 20;
+            const int wordWidth = renderer.getTextAdvanceX(font, block.wordText(0), block.wordStyle(0));
+            int top = y, bottom = y + style.lineHeight;
+            while (top < bottom && !renderer.hasBlackPixels(x, top, wordWidth, 1)) ++top;
+            while (bottom > top && !renderer.hasBlackPixels(x, bottom - 1, wordWidth, 1)) --bottom;
+            if (rows == 0) bodyInkHeight = bottom - top;
+            if (rows == 1 && (bodyInkHeight <= 0 || bottom - top <= bodyInkHeight))
+              fail("Ruled heading glyphs did not get taller");
+            previousBottom = rowBottom;
+            ++rows;
+          }
+          ReaderRuling{1, 20, width, height + 20, 100}.drawPage(renderer, *restored, bodyFont, 20);
+          captureStatusBarScreen(captureName);
+          Storage.remove(pagePath);
+        },
+        true, "", "", 0, {}, nullptr, &css);
+    parser.setRuled(true);
+    if (!parser.parseAndBuildPages() || rows != 3) fail("Ruled heading did not render all three rows");
+    Storage.remove(path.c_str());
+    LOG_INF("SMOKE", "Ruled heading: 16pt body, 23pt heading, cache and visible glyph height passed");
+  }
+#endif
+
   void verifyBitmapFontSizes() {
     const auto orientation = renderer.getOrientation();
 #if CROSSINK_SCALABLE_FONTS
@@ -3264,11 +8507,13 @@ class SimulatorSmokeTest {
 #else
     for (const int base : {BITTER_12_FONT_ID, LEXENDDECA_12_FONT_ID}) {
       if (renderer.getFontPointSize(base) != 12) fail("Bitmap body size missing");
-      for (const auto pair : {std::pair<uint8_t, uint8_t>{8, 10}, {11, 10}, {13, 14}, {15, 16}, {44, 16}}) {
+      for (const auto pair : {std::pair<uint8_t, uint8_t>{8, 10}, {11, 10}, {13, 14}, {15, 16}, {44, 44}}) {
         const int chosen = renderer.getFontIdForSize(base, pair.first);
         if (renderer.getFontPointSize(chosen) != pair.second) fail("Bitmap size snapping failed");
       }
       renderer.setOrientation(GfxRenderer::Portrait);
+      verifyEnlargedRuledHeading(renderer.getFontIdForSize(base, 16),
+                                 base == BITTER_12_FONT_ID ? "c3-bitter-ruled-heading" : "c3-lexend-ruled-heading");
       verifyBlockFontSizes(base, base == BITTER_12_FONT_ID ? "c3-bitter" : "c3-lexend");
       renderer.setOrientation(GfxRenderer::LandscapeClockwise);
       verifyBlockFontSizes(base, base == BITTER_12_FONT_ID ? "c3-bitter-landscape" : "c3-lexend-landscape");
@@ -3301,6 +8546,7 @@ class SimulatorSmokeTest {
       if (sdFontSystem.restoreReaderFont(renderer) != original) fail("Bitmap dictionary return lost content sizes");
       verifyBlockFontSizes(original, "bitmap-sd-dictionary-return");
       verifyBitmapBook(original, "sd12");
+      if (std::getenv("CROSSINK_SIMULATOR_SMOKE_CPFONT_HEADINGS")) verifyCpfontHeadingSizes(family);
     }
     renderer.setOrientation(orientation);
     LOG_INF("SMOKE", "Bitmap size snapping, page cache and selection passed");
@@ -3310,6 +8556,10 @@ class SimulatorSmokeTest {
 #if CROSSINK_APP_CAP_TOUCH
     const char* contextMenu = std::getenv("CROSSINK_SIMULATOR_SMOKE_CONTEXT_MENU_SYNC_RETURN");
     const bool fromLibrary = contextMenu && std::string_view(contextMenu) == "library";
+    const bool fromHome = contextMenu && std::string_view(contextMenu) == "home";
+    const bool fromHomeDrawer = contextMenu && std::string_view(contextMenu) == "home-drawer";
+    const bool fromReaderDrawer = contextMenu && std::string_view(contextMenu) == "reader-drawer";
+    const bool fromFrontlightDrawer = fromHomeDrawer || fromReaderDrawer;
     const char* phase = std::getenv("CROSSINK_SIMULATOR_SMOKE_FILE_BROWSER_SYNC_PHASE");
     if (!phase) {
       const char* bookPath = std::getenv("CROSSINK_SIMULATOR_SMOKE_BOOK");
@@ -3330,11 +8580,53 @@ class SimulatorSmokeTest {
         }
         if (!RECENT_BOOKS.saveToFile()) fail("Cannot save Library sync fixture");
         activityManager.goToLibrary();
+      } else if (fromHome || fromFrontlightDrawer) {
+        RECENT_BOOKS.addOrUpdateBook(bookPath, "Sync EPUB", "", "", RecentBook::CoverState::Missing);
+        if (fromFrontlightDrawer)
+          activityManager.goToReader(bookPath, true);
+        else
+          activityManager.goHome();
+      } else if (!contextMenu) {
+        // The Frontlight shortcut syncs the last opened book, so it needs the
+        // same saved EPUB metadata that a previously opened book would have.
+        activityManager.goToReader(bookPath, true);
       } else {
         activityManager.goToFileBrowser(bookPath);
       }
+      setenv("CROSSINK_SIMULATOR_SMOKE_FILE_BROWSER_SYNC_PHASE",
+             fromHomeDrawer || !contextMenu ? "warm-drawer-book" : "launch", 1);
+      settleFrames = 4;
+      return;
+    }
+    if (std::string_view(phase) == "warm-drawer-book") {
+      if (!activityManager.isCurrentActivityNamed("EpubReader") ||
+          activityManager.requestUpdateAndWait() != RequestUpdateResult::Rendered)
+        fail("Could not prepare the previously opened EPUB for Frontlight sync");
+      if (fromHomeDrawer)
+        activityManager.goHome();
+      else
+        activityManager.goToFileBrowser(std::getenv("CROSSINK_SIMULATOR_SMOKE_BOOK"));
       setenv("CROSSINK_SIMULATOR_SMOKE_FILE_BROWSER_SYNC_PHASE", "launch", 1);
       settleFrames = 4;
+      return;
+    }
+    if (std::string_view(phase) == "launch" && fromHome) {
+      if (!activityManager.isCurrentActivityNamed("Home")) fail("Expected Home before menu sync");
+      activityManager.requestUpdateAndWait();
+      const auto [x, y] = homeCoverTouchPoint(0);
+      mappedInputManager.simulatorInjectTouchDown(x, y);
+      activityManager.loop();
+      mappedInputManager.simulatorClearInputFrame();
+      delay(525);
+      activityManager.loop();
+      mappedInputManager.simulatorInjectTouchRelease(x, y);
+      activityManager.loop();
+      mappedInputManager.simulatorClearInputFrame();
+      setenv("CROSSINK_SIMULATOR_SMOKE_FILE_BROWSER_SYNC_PHASE", "drawer", 1);
+      inputScript = {render("Home cover menu opened", 4), assertActivity("FileBrowserAction")};
+      for (int row = 0; row < 3; ++row) addTap(mappedInputManager.menuButton(MappedInputManager::Button::Down));
+      inputScript.push_back(press(MappedInputManager::Button::Confirm));
+      scriptIndex = 0;
       return;
     }
     if (std::string_view(phase) == "launch" && fromLibrary) {
@@ -3374,6 +8666,22 @@ class SimulatorSmokeTest {
       return;
     }
     if (std::string_view(phase) == "launch") {
+      if (fromFrontlightDrawer) {
+        if (!activityManager.isCurrentActivityNamed(fromReaderDrawer ? "EpubReader" : "Home"))
+          fail("Expected the book or Home before opening the Frontlight drawer");
+        const int width = renderer.getScreenWidth();
+        const int height = renderer.getScreenHeight();
+        setenv("CROSSINK_SIMULATOR_SMOKE_FILE_BROWSER_SYNC_PHASE", "drawer", 1);
+        inputScript = {touchDown(width / 2, 8),
+                       touchMove(width / 2, height / 4),
+                       touchRelease(width / 2, height / 4),
+                       render("Frontlight drawer opened", 4),
+                       {ScriptActionType::OpenFrontlightSync, MappedInputManager::Button::Back, nullptr, 0, 0, 0},
+                       render("Frontlight sync choices opened", 4),
+                       press(MappedInputManager::Button::Confirm)};
+        scriptIndex = 0;
+        return;
+      }
       auto* browser = dynamic_cast<FileBrowserActivity*>(activityManager.simulatorCurrentActivity());
       if (!browser || browser->simulatorFolderPath() != "/books" || browser->simulatorSelectedIndex() == 0)
         fail("Expected a selected book inside its folder before sync");
@@ -3413,10 +8721,14 @@ class SimulatorSmokeTest {
     }
     if (std::string_view(phase) == "network") {
       if (!activityManager.isCurrentActivityNamed("WifiSelection")) fail("Expected Wi-Fi selection after reboot");
-      const auto expectedOrigin = fromLibrary ? PendingOverlayOrigin::Library : PendingOverlayOrigin::FileBrowser;
-      if (APP_STATE.pendingOverlayResume.origin != expectedOrigin ||
-          (!fromLibrary && APP_STATE.pendingOverlayResume.fileBrowserPath != "/books") ||
-          (fromLibrary && APP_STATE.pendingOverlayResume.libraryQuery != "Sync"))
+      const auto expectedOrigin = fromHome      ? PendingOverlayOrigin::Home
+                                  : fromLibrary ? PendingOverlayOrigin::Library
+                                                : PendingOverlayOrigin::FileBrowser;
+      if (!fromFrontlightDrawer &&
+          (APP_STATE.pendingOverlayResume.origin != expectedOrigin ||
+           (fromHome && !APP_STATE.pendingOverlayResume.returnsToHomeAfterBookSync()) ||
+           (!fromHome && !fromLibrary && APP_STATE.pendingOverlayResume.fileBrowserPath != "/books") ||
+           (fromLibrary && APP_STATE.pendingOverlayResume.libraryQuery != "Sync")))
         fail("Book list return route was lost across network reboot");
       setenv("CROSSINK_SIMULATOR_SMOKE_FILE_BROWSER_SYNC_PHASE", "returned", 1);
       inputScript = {press(MappedInputManager::Button::Back), release(MappedInputManager::Button::Back)};
@@ -3426,8 +8738,36 @@ class SimulatorSmokeTest {
     // The Back input exits Wi-Fi selection and sync, then performs the cleanup
     // reboot. Until that happens, keep feeding the real activity input loop.
     if (!inputScript.empty()) {
-      if (scriptIndex < inputScript.size()) runReaderInputScript();
-      return;
+      if (scriptIndex < inputScript.size()) {
+        runReaderInputScript();
+        return;
+      }
+      if (std::string_view(phase) != "frontlight-closed-book") return;
+    }
+    if (fromFrontlightDrawer) {
+      if (std::string_view(phase) == "returned") {
+        if (!activityManager.isCurrentActivityNamed("EpubReader") ||
+            activityManager.getCurrentBookPath() != std::getenv("CROSSINK_SIMULATOR_SMOKE_BOOK"))
+          fail("Frontlight sync did not resume directly in the book");
+        setenv("CROSSINK_SIMULATOR_SMOKE_FILE_BROWSER_SYNC_PHASE", "frontlight-closed-book", 1);
+        inputScript = {press(MappedInputManager::Button::Back), release(MappedInputManager::Button::Back),
+                       render("Closed the book after Frontlight sync", 4)};
+        scriptIndex = 0;
+        return;
+      }
+      if (!activityManager.isCurrentActivityNamed("Home") || APP_STATE.pendingOverlayResume.valid())
+        fail("Frontlight drawer reopened after closing the synced book");
+      LOG_INF("SMOKE", "Simulator smoke test passed: Frontlight Book Sync keeps the drawer closed");
+      std::_Exit(0);
+    }
+    if (fromHome) {
+      if (!activityManager.isCurrentActivityNamed("Home") ||
+          activityManager.getCurrentBookPath() != std::getenv("CROSSINK_SIMULATOR_SMOKE_BOOK"))
+        fail("Sync did not return to the Home book");
+      if (APP_STATE.pendingOverlayResume.origin != PendingOverlayOrigin::None)
+        fail("Home sync return route was not cleared");
+      LOG_INF("SMOKE", "Simulator smoke test passed: Home cover menu sync returns through both reboots");
+      std::_Exit(0);
     }
     if (fromLibrary) {
       auto* library = dynamic_cast<LibraryActivity*>(activityManager.simulatorCurrentActivity());
@@ -3462,6 +8802,12 @@ class SimulatorSmokeTest {
 
   void tickFilenameFont() {
 #if CROSSINK_SCALABLE_FONTS
+    // A translated label containing the probe must have loaded the font during
+    // rendering. For Latin-only labels, trigger the lazy load explicitly.
+    const auto canLoadFallback = [](const char* label) {
+      if (!std::strstr(label, "一")) renderer.getTextWidth(UI_10_FONT_ID, "一");
+      return renderer.getFontMap().at(UI_10_FONT_ID).hasCodepoint(0x4e00);
+    };
     const char* family = std::getenv("CROSSINK_SIMULATOR_SMOKE_FILENAME_FONT");
     if (scriptIndex < inputScript.size()) {
       runReaderInputScript();
@@ -3478,17 +8824,32 @@ class SimulatorSmokeTest {
         UITheme::getInstance().reload();
         filenameFontSystem.invalidate();
         if (!filenameFontSystem.ensureLoaded(renderer)) fail("None filename font failed");
+        std::strncpy(SETTINGS.filenameFallbackFont, family, sizeof(SETTINGS.filenameFallbackFont) - 1);
+        filenameFontSystem.invalidate();
+        filenameFontSystem.refreshIfLoaded(renderer);
+        renderer.getTextWidth(UI_10_FONT_ID, "English title");
+        if (filenameFontSystem.fingerprint()) fail("Built-in Latin text loaded the SD fallback");
+        renderer.getTextWidth(UI_10_FONT_ID, "\xE4\xB8\x80");
+        if (!filenameFontSystem.fingerprint() || !renderer.getFontMap().at(UI_10_FONT_ID).hasCodepoint(0x4e00))
+          fail("Measuring a missing character did not load the SD fallback");
+        SETTINGS.filenameFallbackFont[0] = '\0';
+        filenameFontSystem.invalidate();
+        if (!filenameFontSystem.ensureLoaded(renderer)) fail("Cannot restore no fallback before picker test");
         const auto device = buildSystemDeviceSettingsList(getSettingsList());
         if (std::none_of(device.begin(), device.end(), [](const SettingInfo& setting) {
               return setting.action == SettingAction::FilenameFallbackFont;
             }))
           fail("Filename setting missing from Device settings");
-        std::vector<std::string> names;
-        if (!filenameFontSystem.discover(names) || std::find(names.begin(), names.end(), family) == names.end())
+        std::vector<FilenameFontSystem::Family> names;
+        if (!filenameFontSystem.discover(names) || std::none_of(names.begin(), names.end(), [&](const auto& entry) {
+              return entry.name == family && entry.error == FontLoadError::None;
+            }))
           fail("Filename fixture family missing");
-        for (const auto& name : names)
-          if (name == "Variable Only" || name == "Bitmap Only" || name == "Corrupt Only")
-            fail("Unsupported filename font offered");
+        for (const auto& entry : names) {
+          if (entry.name == "Bitmap Only") fail("Bitmap filename font offered");
+          if ((entry.name == "Variable Only" || entry.name == "Corrupt Only") && entry.error == FontLoadError::None)
+            fail("Unsupported filename font lacks a failure reason");
+        }
         activityManager.replaceActivity(std::make_unique<SettingsActivity>(renderer, mappedInputManager));
         queueStep("Filename Settings entry", SmokeStep::Start, 4);
         break;
@@ -3520,7 +8881,39 @@ class SimulatorSmokeTest {
         const auto* settings = dynamic_cast<SettingsActivity*>(activityManager.simulatorCurrentActivity());
         if (!settings || !settings->simulatorOptionPopupActive()) fail("Filename picker did not open");
         const auto& names = settings->simulatorFilenameFontNames();
-        const auto found = std::find(names.begin(), names.end(), family);
+        const char* failedFamily = std::getenv("CROSSINK_SIMULATOR_SMOKE_FILENAME_FONT_ERROR");
+        if (!failedFamily) failedFamily = "Corrupt Only";
+        const auto unavailable =
+            std::find_if(names.begin(), names.end(), [&](const auto& entry) { return entry.name == failedFamily; });
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_FILENAME_FONT_ERROR") && unavailable == names.end())
+          fail("Expected failing family is missing from picker");
+        if (unavailable != names.end() && filenameFontErrorPhase < 3) {
+          if (unavailable->error == FontLoadError::None) fail("Unavailable picker family lacks a failure reason");
+          switch (filenameFontErrorPhase++) {
+            case 0:
+              for (int i = 0; i < std::distance(names.begin(), unavailable); ++i)
+                addTap(MappedInputManager::Button::Down);
+              inputScript.push_back(render("Unavailable UI font highlighted", 4));
+              break;
+            case 1:
+              captureStatusBarScreen("filename-font-unavailable");
+              addTap(MappedInputManager::Button::Confirm);
+              inputScript.push_back(render("Unavailable UI font selected", 4));
+              break;
+            case 2:
+              if (SETTINGS.filenameFallbackFont[0] || renderer.filenameFontId(UI_10_FONT_ID) != UI_10_FONT_ID)
+                fail("Failed font selection changed the previous None choice");
+              captureStatusBarScreen("filename-font-load-error");
+              addTap(MappedInputManager::Button::Confirm);  // Dismiss the error.
+              addTap(MappedInputManager::Button::Confirm);  // Reopen the picker.
+              inputScript.push_back(render("UI font picker retry", 4));
+              break;
+          }
+          --filenameFontPhase;
+          break;
+        }
+        const auto found =
+            std::find_if(names.begin(), names.end(), [&](const auto& entry) { return entry.name == family; });
         if (found == names.end()) fail("Filename picker lacks selected family");
         captureStatusBarScreen("filename-font-picker");
         for (int i = 0; i < std::distance(names.begin(), found); ++i) addTap(MappedInputManager::Button::Down);
@@ -3538,14 +8931,17 @@ class SimulatorSmokeTest {
           const auto& primary = fonts.at(id);
           const auto& composite = fonts.at(compositeId);
           for (auto style : {EpdFontFamily::REGULAR, EpdFontFamily::BOLD}) {
-            if (primary.getGlyphData('A', style).fontData != primary.getData(style) ||
-                primary.getGlyphData('A', style).glyph != composite.getGlyphData('A', style).glyph)
+            EpdGlyph decoded;
+            const auto latin = primary.getGlyphData(decoded, 'A', style);
+            const auto compositeLatin = composite.getGlyphData(decoded, 'A', style);
+            if (!latin.glyph || latin.fontData != primary.getData(style) || latin.fontData != compositeLatin.fontData ||
+                latin.index != compositeLatin.index)
               fail("Filename font replaced built-in Latin");
-            const auto cjk = composite.getGlyphData(0x4e00, style);
+            const auto cjk = composite.getGlyphData(decoded, 0x4e00, style);
             if (!composite.hasCodepoint(0x4e00) || !cjk.glyph || cjk.fontData == primary.getData(style))
               fail("Missing CJK fallback glyph");
             const bool covered = primary.hasCodepoint(0x4e00, style);
-            const auto sharedCjk = primary.getGlyphData(0x4e00, style);
+            const auto sharedCjk = primary.getGlyphData(decoded, 0x4e00, style);
             const int sharedWidth = renderer.getTextWidth(id, "Menu 一 Հայերեն", style);
             const int aliasWidth = renderer.getTextWidth(compositeId, "Menu 一 Հայերեն", style);
             // Scalable glyph descriptors rotate through scratch slots; compare
@@ -3677,7 +9073,7 @@ class SimulatorSmokeTest {
       }
       case 13: {
         RenderLock lock;
-        if (renderer.filenameFontId(UI_10_FONT_ID) == UI_10_FONT_ID) fail("Chapter entry did not load fallback");
+        if (!canLoadFallback(tr(STR_SELECT_CHAPTER))) fail("Chapter entry did not load fallback");
         captureStatusBarScreen("metadata-chapters-small");
         SETTINGS.uiScale = CrossPointSettings::UI_SCALE_LARGE;
         UITheme::getInstance().reload();
@@ -3691,12 +9087,11 @@ class SimulatorSmokeTest {
       case 14: {
         RenderLock lock;
         captureStatusBarScreen("metadata-chapters-large");
-        Bookmark bookmark{};
-        std::strcpy(bookmark.chapterTitle, "Chapter 一 Հայերեն");
-        std::strcpy(bookmark.snippet, "Latin title 一 Հայերեն");
-        bookmark.progress = 0.5f;
-        activityManager.replaceActivity(std::make_unique<EpubReaderBookmarkListActivity>(
-            renderer, mappedInputManager, std::vector<Bookmark>{bookmark}));
+        if (!BOOKMARKS.loadForBook("/books/metadata.epub", "Metadata", "Author", "epub"))
+          fail("Metadata bookmark store failed");
+        BOOKMARKS.clearAll();
+        BOOKMARKS.addBookmark(0, 0.5f, 1, "Chapter 一 Հայերեն", UINT16_MAX, "Latin title 一 Հայերեն");
+        activityManager.replaceActivity(std::make_unique<EpubReaderBookmarkListActivity>(renderer, mappedInputManager));
         queueStep("Metadata bookmarks", SmokeStep::Start, 6);
         break;
       }
@@ -3723,8 +9118,9 @@ class SimulatorSmokeTest {
       case 17: {
         RenderLock lock;
         captureStatusBarScreen("metadata-clipping-detail");
-        activityManager.replaceActivity(std::make_unique<XtcReaderMenuActivity>(
-            renderer, mappedInputManager, "Latin book title 一 Հայերեն", true, false, true, true));
+        activityManager.replaceActivity(
+            std::make_unique<XtcReaderMenuActivity>(renderer, mappedInputManager, "Latin book title 一 Հայերեն", true,
+                                                    false, true, true, 0, ReaderTimeLeftLabels{}));
         queueStep("Metadata book menu", SmokeStep::Start, 6);
         break;
       }
@@ -3751,9 +9147,8 @@ class SimulatorSmokeTest {
           fail("None did not remove filename fallback");
         if (renderer.getFontMap().at(UI_10_FONT_ID).hasCodepoint(0x4e00))
           fail("None left shared UI fallback registered");
-        // Settings must load the shared UI font even without a Home/Library
-        // visit. --language-file can add missing characters to these labels.
         std::strncpy(SETTINGS.filenameFallbackFont, family, sizeof(SETTINGS.filenameFallbackFont) - 1);
+        filenameFontSystem.invalidate();
         SETTINGS.uiScale = CrossPointSettings::UI_SCALE_SMALL;
         UITheme::getInstance().reload();
         activityManager.replaceActivity(std::make_unique<SettingsActivity>(renderer, mappedInputManager));
@@ -3762,8 +9157,7 @@ class SimulatorSmokeTest {
       }
       case 20: {
         RenderLock lock;
-        if (!renderer.getFontMap().at(UI_10_FONT_ID).hasCodepoint(0x4e00))
-          fail("Cold Settings entry did not load UI font");
+        if (!canLoadFallback(tr(STR_SETTINGS_TITLE))) fail("Cold Settings entry did not load UI font");
         captureStatusBarScreen("ui-translated-settings-small");
         SETTINGS.uiScale = CrossPointSettings::UI_SCALE_LARGE;
         UITheme::getInstance().reload();
@@ -3789,8 +9183,7 @@ class SimulatorSmokeTest {
       }
       case 23: {
         RenderLock lock;
-        if (!renderer.getFontMap().at(UI_10_FONT_ID).hasCodepoint(0x4e00))
-          fail("Settings return did not restore UI fallback");
+        if (!canLoadFallback(tr(STR_SETTINGS_TITLE))) fail("Settings return did not restore UI fallback");
         captureStatusBarScreen("ui-translated-settings-after-usb");
         activityManager.simulatorCurrentActivity()->startActivityForResult(
             std::make_unique<CrossPointWebServerActivity>(renderer, mappedInputManager), [](const ActivityResult&) {});
@@ -3807,8 +9200,7 @@ class SimulatorSmokeTest {
       }
       case 25: {
         RenderLock lock;
-        if (!activityManager.simulatorCurrentActivity()->isHomeActivity() ||
-            !renderer.getFontMap().at(UI_10_FONT_ID).hasCodepoint(0x4e00))
+        if (!activityManager.simulatorCurrentActivity()->isHomeActivity() || !canLoadFallback(tr(STR_LIBRARY)))
           fail("File Transfer exit did not restore UI fallback");
         SETTINGS.filenameFallbackFont[0] = '\0';
         filenameFontSystem.ensureLoaded(renderer);
@@ -3922,6 +9314,12 @@ class SimulatorSmokeTest {
         if (!std::strstr(manager->simulatorLabel(2), expected) ||
             std::strstr(manager->simulatorLabel(2), tr(STR_ASSET_USE)))
           fail("Hyphenation row status does not match pack state");
+        const auto communityIndex = getLanguageEntries().size;
+        const auto* communityLabel = manager->simulatorLabel(communityIndex);
+        if (std::strncmp(communityLabel, "zz:", 3) ||
+            !std::strstr(communityLabel, tr(STR_HYPHENATION_INSTALL_ACTION)) ||
+            *manager->simulatorLabel(communityIndex + 1))
+          fail("Hyphenation list did not filter community packs by header identity");
         {
           RenderLock lock;
           captureStatusBarScreen(stage ? "hyphenation-installed" : "hyphenation-sd");
@@ -3962,6 +9360,18 @@ class SimulatorSmokeTest {
   }
 
   void tickCalibration() {
+    if (std::getenv("CROSSINK_SIMULATOR_SMOKE_THEME_CALIBRATION")) {
+      RenderLock lock;
+      if (!ScreenCalibrationSmokeTest::themeArtwork(
+              [this](const std::string& name) { captureStatusBarScreen(name.c_str()); }))
+        fail("Theme calibration artwork escaped the safe area");
+      if (!ScreenCalibrationSmokeTest::themeCoverGeneration(
+              [this](const std::string& name) { captureStatusBarScreen(name.c_str()); }))
+        fail("Theme thumbnail generation did not match its displayed size");
+      if (!ScreenCalibrationSmokeTest::legacyXtcThumbnails()) fail("Theme reused an old XTC thumbnail size");
+      LOG_INF("SMOKE", "Simulator smoke test passed: Minimal/Dashboard calibrated home and sleep artwork");
+      std::_Exit(0);
+    }
     if (scriptIndex < inputScript.size()) {
       runReaderInputScript();
       return;
@@ -4070,7 +9480,17 @@ class SimulatorSmokeTest {
             renderer.getViewableInsets() != ScreenInsets{})
           fail("Calibration draft changed live geometry");
         renderCapture("calibration-edited-buttons");
-        for (int i = 0; i < 4; ++i) addTap(MappedInputManager::Button::Down);
+        // Tune both corner rows with buttons, independently of edge calibration.
+        for (int i = 0; i < 3; ++i) addTap(MappedInputManager::Button::Down);
+        addTap(MappedInputManager::Button::Confirm);
+        for (int i = 0; i < 40; ++i) addTap(MappedInputManager::Button::Down);
+        addTap(MappedInputManager::Button::Confirm);
+        addTap(MappedInputManager::Button::Down);
+        addTap(MappedInputManager::Button::Confirm);
+        for (int i = 0; i < 12; ++i) addTap(MappedInputManager::Button::Down);
+        addTap(MappedInputManager::Button::Confirm);
+        calibrationExpected.cornerInsets = {{40, 12}};
+        for (int i = 0; i < 2; ++i) addTap(MappedInputManager::Button::Down);
         addTap(MappedInputManager::Button::Confirm);
         inputScript.push_back(render("Calibration saved back to Settings", 4));
         inputScript.push_back(assertActivity("Settings"));
@@ -4099,7 +9519,8 @@ class SimulatorSmokeTest {
         auto* editor = dynamic_cast<ScreenCalibrationActivity*>(activityManager.simulatorCurrentActivity());
         if (!editor || editor->simulatorDraft() != calibrationExpected)
           fail("Calibration reopen lost persisted values");
-        for (int i = 0; i < 4; ++i) addTap(MappedInputManager::Button::Down);
+        renderCapture("calibration-custom-corners");
+        for (int i = 0; i < 6; ++i) addTap(MappedInputManager::Button::Down);
         addTap(MappedInputManager::Button::Confirm);
         inputScript.push_back(render("Calibration reset draft", 4));
         break;
@@ -4129,8 +9550,12 @@ class SimulatorSmokeTest {
         auto* editor = dynamic_cast<ScreenCalibrationActivity*>(activityManager.simulatorCurrentActivity());
         if (!editor) fail("Calibration touch entry failed");
         if (mappedInputManager.hasTouch()) {
-          tapControl(*editor, 12);  // Right edge increase.
+          tapControl(*editor, 16);  // Right edge increase.
           calibrationExpected.adjust(1, 1);
+          tapControl(*editor, 19);  // Top corner increase.
+          tapControl(*editor, 14);  // Bottom corner decrease.
+          calibrationExpected.adjustCorner(0, 1);
+          calibrationExpected.adjustCorner(1, -1);
         } else {
           addTap(MappedInputManager::Button::Confirm);
           addTap(MappedInputManager::Button::Down);
@@ -4145,9 +9570,9 @@ class SimulatorSmokeTest {
         if (!editor || editor->simulatorDraft() != calibrationExpected) fail("Calibration touch adjustment failed");
         renderCapture("calibration-edited-touch");
         if (mappedInputManager.hasTouch())
-          tapControl(*editor, 5);
+          tapControl(*editor, 7);
         else {
-          for (int i = 0; i < 5; ++i) addTap(MappedInputManager::Button::Down);
+          for (int i = 0; i < 7; ++i) addTap(MappedInputManager::Button::Down);
           addTap(MappedInputManager::Button::Confirm);
         }
         inputScript.push_back(render("Calibration touch saved", 4));
@@ -4173,14 +9598,14 @@ class SimulatorSmokeTest {
         calibrationStoragePath = storage ? storage : ".screen-calibration.nvs";
         setenv("CROSSINK_CALIBRATION_PATH", "/missing-calibration-directory/settings", 1);
         if (mappedInputManager.hasTouch()) {
-          tapControl(*editor, 11);
+          tapControl(*editor, 15);
           inputScript.push_back(render("Calibration unsaved touch edit", 4));
-          tapControl(*editor, 5);
+          tapControl(*editor, 7);
         } else {
           addTap(MappedInputManager::Button::Confirm);
           addTap(MappedInputManager::Button::Down);
           addTap(MappedInputManager::Button::Confirm);
-          for (int i = 0; i < 5; ++i) addTap(MappedInputManager::Button::Down);
+          for (int i = 0; i < 7; ++i) addTap(MappedInputManager::Button::Down);
           addTap(MappedInputManager::Button::Confirm);
         }
         inputScript.push_back(render("Calibration save error", 4));
@@ -4194,7 +9619,7 @@ class SimulatorSmokeTest {
         setenv("CROSSINK_CALIBRATION_PATH", calibrationStoragePath.c_str(), 1);
         if (HalScreenCalibration::load() != calibrationExpected) fail("Failed save changed persisted geometry");
         if (mappedInputManager.hasTouch())
-          tapControl(*editor, 6);
+          tapControl(*editor, 8);
         else
           addTap(MappedInputManager::Button::Back);
         inputScript.push_back(render("Calibration save failure cancelled", 4));
@@ -4204,9 +9629,21 @@ class SimulatorSmokeTest {
         if (!activityManager.isCurrentActivityNamed("Settings"))
           fail("Calibration error cancel did not restore Settings");
         RenderLock lock;
+        if (!ScreenCalibrationSmokeTest::safeAreaContract(
+                lock, [this](const std::string& name) { captureStatusBarScreen(name.c_str()); }))
+          fail("Calibration default/custom UI boundary contract failed");
         if (!ScreenCalibrationSmokeTest::geometry(
                 lock, [this](const std::string& name) { captureStatusBarScreen(name.c_str()); }))
           fail("Calibration maximum headers, status, touch targets, or list bounds failed");
+        if (!ScreenCalibrationSmokeTest::calibrationEditor(
+                lock, [this](const std::string& name) { captureStatusBarScreen(name.c_str()); }))
+          fail("Calibration responsive controls or draft preview failed");
+        if (!ScreenCalibrationSmokeTest::coverGridCorners(
+                [this](const std::string& name) { captureStatusBarScreen(name.c_str()); }))
+          fail("Cover Grid corner clearance narrowed book rows or missed bottom tabs");
+        if (!ScreenCalibrationSmokeTest::cornerClearance(
+                [this](const std::string& name) { captureStatusBarScreen(name.c_str()); }))
+          fail("Corner clearance changed status bar vertical position");
         if (!ScreenCalibrationSmokeTest::statusBarOrigin(lock))
           fail("Calibration status bar origin differs between screens");
         if (!ScreenCalibrationSmokeTest::keyboardAndHints(
@@ -4299,7 +9736,8 @@ class SimulatorSmokeTest {
       }
       case 19: {
         auto* browser = dynamic_cast<FileBrowserActivity*>(activityManager.simulatorCurrentActivity());
-        if (!browser || browser->simulatorSafeRect().x != 3 || browser->simulatorSafeRect().y != 9)
+        if (!browser || browser->simulatorSafeRect().x != ScreenInsets{}.edges[3] ||
+            browser->simulatorSafeRect().y != ScreenInsets{}.edges[0])
           fail("Browser retained old SDK bounds after calibration reset");
         renderCapture("calibration-browser-resume-reset");
         if (mappedInputManager.hasTouchHardware()) {
@@ -4465,7 +9903,7 @@ class SimulatorSmokeTest {
         if (std::strcmp(I18N.getCode(), "EN")) fail("Release notes smoke expects the English UI");
         if (!I18N.hasTranslation(StrId::STR_WHATS_NEW) || releaseNotesNeedLanguageUpdate() ||
             notes->simulatorUpdateOffered())
-          fail("English must offer Install Languages, not Update");
+          fail("English must not offer a language update");
         if (notes->simulatorPageCount() < 1) fail("What's New has no pages");
         if (notes->simulatorPageCount() > 1) {
           addTap(mappedInputManager.menuButton(MappedInputManager::Button::Down));
@@ -4516,6 +9954,8 @@ class SimulatorSmokeTest {
       }
       case 4:
         if (APP_STATE.releaseNotesSeen != 0) fail("Opening Release Notes from Settings changed the seen revision");
+        if (currentReleaseNotes().simulatorActionRect(0).width <= 0)
+          fail("Manually opened Release Notes must still offer Install Languages");
         captureStatusBarScreen("release-notes-from-settings");
         addTap(MappedInputManager::Button::Back);
         inputScript.push_back(render("Release Notes closed to Settings", 4));
@@ -4532,41 +9972,32 @@ class SimulatorSmokeTest {
         if (releaseNotesOfferLanguageUpdate("EN", "EN", 0)) fail("English must not offer Update");
         if (releaseNotesOfferLanguageUpdate("XX-CUSTOM", "EN", 0)) fail("Custom languages must not offer Update");
         activityManager.goHome();
-        queueStep("Home before What's New Install Languages", SmokeStep::Start, 4);
+        queueStep("Home before fresh What's New", SmokeStep::Start, 4);
         releaseNotesPhase = 6;
         break;
       case 6:
-        // FirstRun Install Languages: Settings > System > Device with the Download Languages popup, and the notes seen.
-        if (!activityManager.isCurrentActivityNamed("Home")) fail("Expected Home before What's New Install Languages");
+        if (!activityManager.isCurrentActivityNamed("Home")) fail("Expected Home before fresh What's New");
         saveReleaseNotesState(0, RELEASE_NOTES_REVISION);
-        openFirstRunReleaseNotes("What's New for Install Languages");
+        openFirstRunReleaseNotes("Fresh What's New without Install Languages");
         releaseNotesPhase = 7;
         break;
-      case 7:
-        if (currentReleaseNotes().simulatorUpdateOffered()) fail("English What's New must offer Install Languages");
+      case 7: {
+        const auto& notes = currentReleaseNotes();
+        if (notes.simulatorUpdateOffered() || notes.simulatorActionRect(1).width > 0 ||
+            (notes.simulatorActionRect(0).width > 0) != mappedInputManager.hasTouch())
+          fail("Fresh What's New must show only Later on touch and no on-screen button otherwise");
         addTap(MappedInputManager::Button::Confirm);
-        inputScript.push_back(render("What's New Install Languages", 6));
-        inputScript.push_back(assertActivity("Settings"));
+        inputScript.push_back(render("Fresh What's New dismissed", 6));
+        inputScript.push_back(assertActivity("Home"));
         releaseNotesPhase = 8;
         break;
-      case 8: {
-        auto* settings = dynamic_cast<SettingsActivity*>(activityManager.simulatorCurrentActivity());
-        if (!settings) fail("Install Languages did not open Settings");
-        if (settings->simulatorActiveSubmenu() != SettingAction::SystemDevice)
-          fail("Install Languages did not land in System > Device");
-        if (!settings->simulatorLanguageDownloadsOpen()) fail("Install Languages did not open Download Languages");
+      }
+      case 8:
         if (APP_STATE.releaseNotesSeen != RELEASE_NOTES_REVISION ||
             savedStateValue("releaseNotesSeen") != RELEASE_NOTES_REVISION)
-          fail("Install Languages did not save releaseNotesSeen");
-        {
-          RenderLock lock;
-          captureStatusBarScreen("release-notes-download-languages");
-        }
-        activityManager.goHome();
-        queueStep("Home before What's New Update", SmokeStep::Start, 4);
+          fail("Dismissing fresh What's New did not save releaseNotesSeen");
         releaseNotesPhase = 9;
         break;
-      }
       case 9:
         // Update: a saved German preference that is not active offers the one-click language download.
         if (!activityManager.isCurrentActivityNamed("Home")) fail("Expected Home before What's New Update");
@@ -4625,16 +10056,30 @@ class SimulatorSmokeTest {
         // Touch: only a completed tap on Later dismisses; a swipe that starts on the buttons pages.
         if (!activityManager.isCurrentActivityNamed("Home")) fail("Expected Home before What's New touch checks");
         saveReleaseNotesState(0, RELEASE_NOTES_REVISION);
+        {
+          RenderLock lock;
+          const GfxRenderer::Orientation orientations[] = {GfxRenderer::Portrait, GfxRenderer::LandscapeClockwise,
+                                                           GfxRenderer::LandscapeCounterClockwise,
+                                                           GfxRenderer::PortraitInverted};
+          renderer.setOrientation(orientations[releaseNotesPass % 4]);
+        }
         openFirstRunReleaseNotes("What's New for touch");
         releaseNotesPhase = 14;
         break;
       case 14: {
         const auto& notes = currentReleaseNotes();
-        if (notes.simulatorPageCount() < 2) fail("Touch swipe check needs a multi-page What's New");
-        const Rect later = notes.simulatorActionRect(1);
+        char captureName[48];
+        std::snprintf(captureName, sizeof(captureName), "release-notes-touch-orientation-%d", releaseNotesPass);
+        captureStatusBarScreen(captureName);
+        const Rect later = notes.simulatorActionRect(0);
         if (later.width <= 0 || later.height <= 0) fail("What's New has no Later button");
         const int x = later.x + later.width / 2;
         const int y = later.y + later.height / 2;
+        // First check a fresh-screen tap in each orientation, then a swipe followed by a tap.
+        if (releaseNotesPass < 4) {
+          releaseNotesPhase = 15;
+          break;
+        }
         inputScript = {touchDown(x, y),
                        touchMove(x, y - 120),
                        touchMove(x, y - 240),
@@ -4646,9 +10091,11 @@ class SimulatorSmokeTest {
       }
       case 15: {
         const auto& notes = currentReleaseNotes();
-        if (notes.simulatorPage() != 1) fail("Swipe from Later did not page (page=%d)", notes.simulatorPage());
+        const int expectedPage = releaseNotesPass < 4 || notes.simulatorPageCount() < 2 ? 0 : 1;
+        if (notes.simulatorPage() != expectedPage)
+          fail("Later touch check expected page %d, got %d", expectedPage, notes.simulatorPage());
         if (APP_STATE.releaseNotesSeen != 0) fail("Swipe from Later marked What's New seen");
-        const Rect later = notes.simulatorActionRect(1);
+        const Rect later = notes.simulatorActionRect(0);
         const int x = later.x + later.width / 2;
         const int y = later.y + later.height / 2;
         inputScript = {touchDown(x, y), touchRelease(x, y), render("What's New Later tapped", 6),
@@ -4660,6 +10107,15 @@ class SimulatorSmokeTest {
         if (APP_STATE.releaseNotesSeen != RELEASE_NOTES_REVISION ||
             savedStateValue("releaseNotesSeen") != RELEASE_NOTES_REVISION)
           fail("Later tap did not save releaseNotesSeen");
+        if (++releaseNotesPass < 8) {
+          releaseNotesPhase = 13;
+          break;
+        }
+        releaseNotesPass = 0;
+        {
+          RenderLock lock;
+          renderer.setOrientation(GfxRenderer::Portrait);
+        }
         releaseNotesPhase = 17;
         break;
 #endif
@@ -4720,9 +10176,9 @@ class SimulatorSmokeTest {
         LOG_INF(
             "SMOKE",
             "Simulator smoke test passed: release notes shown once over Home, Close saves seen, Settings row "
-            "opens notes without changing seen, English offers Install Languages, saved inactive language offers "
+            "opens notes without changing seen, fresh English omits Install Languages, saved inactive language offers "
             "Update, "
-            "Install Languages opens Download Languages, Update reboots to the language download without marking seen"
+            "manual notes retain Install Languages, Update reboots to the language download without marking seen"
 #if CROSSINK_APP_CAP_TOUCH
             ", Later tap dismisses but a swipe from the buttons pages"
 #endif
@@ -4792,7 +10248,7 @@ class SimulatorSmokeTest {
         fail("What's New content escaped the hint-safe area (%d,%d %dx%d vs %d,%d %dx%d)", r.x, r.y, r.width, r.height,
              safe.x, safe.y, safe.width, safe.height);
     }
-    // Touch devices and, since the Install Languages button, button devices both draw an on-screen action.
+    // FirstRun without a language update only draws Later on touch devices.
     const Rect action = notes.simulatorActionRect(0);
     if (action.width <= 0 || action.x < safe.x || action.x + action.width > safe.x + safe.width ||
         action.y + action.height > safe.y + safe.height)
@@ -5081,6 +10537,7 @@ class SimulatorSmokeTest {
     if (!about || !about->simulatorScopePopupActive()) fail("Support scope popup missing");
 #if CROSSINK_APP_CAP_TOUCH
     const auto hit = about->simulatorScopePopup().simulatorOptionRect(scope);
+    if (hit.width <= 0 || hit.height <= 0) fail("Support scope option is not visible");
     inputScript = {touchDown(hit.x + hit.width / 2, hit.y + hit.height / 2),
                    touchRelease(hit.x + hit.width / 2, hit.y + hit.height / 2)};
 #else
@@ -5344,8 +10801,290 @@ class SimulatorSmokeTest {
     }
   }
 
+  void tickFontBrowserReturn() {
+    static unsigned phase = 0;
+    const char* family = std::getenv("CROSSINK_SIMULATOR_SMOKE_FONT_FAMILY");
+    if (!family) fail("Font browser return requires an SD font fixture");
+    if (phase == 0) {
+      if (!activityManager.isCurrentActivityNamed("WifiSelection")) return;
+      if (sdFontSystem.registry().getFamilyCount() || sdFontSystem.resolveFontId(family, 12))
+        fail("Minimal network boot eagerly loaded reader fonts");
+      // Cancel the real network child, then leave Download Fonts through its
+      // normal result/onExit path without installing or deleting anything.
+      ActivityResult cancelled;
+      cancelled.isCancelled = true;
+      activityManager.simulatorCurrentActivity()->setResult(std::move(cancelled));
+      activityManager.simulatorCurrentActivity()->finish();
+      ++phase;
+      return;
+    }
+    if (phase == 1) {
+      if (!activityManager.isCurrentActivityNamed("Home")) return;
+      if (std::strcmp(SETTINGS.sdFontFamilyName, family) != 0) fail("Font browser changed the saved selection");
+      const int fontId = sdFontSystem.resolveFontId(family, SETTINGS.readerFontPointSize);
+      if (!fontId || SETTINGS.getReaderFontId() != fontId) fail("Font browser return lost the SD font resolver");
+      activityManager.goToReader(std::getenv("CROSSINK_SIMULATOR_SMOKE_BOOK"));
+      ++phase;
+      return;
+    }
+    auto* reader = dynamic_cast<EpubReaderActivity*>(activityManager.simulatorCurrentActivity());
+    if (!reader) return;
+    if (!EpubReaderCompletionSmokeTest::fontBrowserReturn(*reader, family)) return;
+    {
+      RenderLock lock;
+      captureStatusBarScreen("font-browser-return");
+    }
+    LOG_INF("SMOKE", "Simulator smoke test passed: font browser return");
+    std::_Exit(0);
+  }
+
+  void tickSleepScreenColors() {
+    // A sleep transition must save/exit the outgoing reader without delivering
+    // another input frame, including any stale hold exposed after capture stops.
+    struct SleepInputProbe final : Activity {
+      int& loops;
+      bool& exited;
+      SleepInputProbe(int& loops, bool& exited)
+          : Activity("SleepInputProbe", ::renderer, mappedInputManager), loops(loops), exited(exited) {}
+      void loop() override { ++loops; }
+      void onExit() override { exited = true; }
+    };
+    int outgoingLoops = 0;
+    bool outgoingExited = false;
+    SETTINGS.sleepScreen = CrossPointSettings::OVERLAY;
+    SETTINGS.quickResumeSleepScreen = CrossPointSettings::QUICK_RESUME_SLEEP_SCREEN::QUICK_RESUME_NEVER;
+    activityManager.replaceActivity(std::make_unique<SleepInputProbe>(outgoingLoops, outgoingExited));
+    activityManager.loop();
+    activityManager.goToSleep();
+    if (outgoingLoops || !outgoingExited || !activityManager.isCurrentActivityNamed("Sleep"))
+      fail("Sleep dispatched outgoing input or skipped reader cleanup");
+
+    // Observe the actual framebuffer at reader exit, while saves would still
+    // be blocking on an SD card. Quick Resume should already be its final frame.
+    struct SleepFeedbackProbe final : Activity {
+      bool readerPage;
+      uint64_t& frameAtPreparation;
+      uint64_t& frameAtExit;
+      SleepFeedbackProbe(bool readerPage, uint64_t& frameAtPreparation, uint64_t& frameAtExit)
+          : Activity("SleepFeedbackProbe", ::renderer, mappedInputManager),
+            readerPage(readerPage),
+            frameAtPreparation(frameAtPreparation),
+            frameAtExit(frameAtExit) {}
+      void prepareForSleep() override {
+        frameAtPreparation = hashBytes(renderer.getFrameBuffer(), renderer.getBufferSize());
+        if (readerPage && SETTINGS.sleepScreen == CrossPointSettings::CUSTOM)
+          captureStatusBarScreen("custom-before-plugins");
+      }
+      bool canSnapshotForSleepOverlay() const override { return readerPage; }
+      void onExit() override {
+        frameAtExit = hashBytes(renderer.getFrameBuffer(), renderer.getBufferSize());
+        if (readerPage && SETTINGS.sleepScreen == CrossPointSettings::QUICK_RESUME)
+          captureStatusBarScreen("quick-resume-at-exit");
+        if (readerPage && SETTINGS.sleepScreen == CrossPointSettings::READING_STATS_SLEEP)
+          captureStatusBarScreen("stats-popup-at-exit");
+      }
+    };
+    SETTINGS.pluginsEnabled = 1;
+    for (const bool readerPage : {false, true}) {
+      APP_STATE.lastSleepFromReader = readerPage;
+      for (int mode = 0; mode < CrossPointSettings::SLEEP_SCREEN_MODE_COUNT; ++mode) {
+        SETTINGS.sleepScreen = mode;
+        uint64_t frameAtPreparation = 0;
+        uint64_t frameAtExit = 0;
+        activityManager.replaceActivity(
+            std::make_unique<SleepFeedbackProbe>(readerPage, frameAtPreparation, frameAtExit));
+        activityManager.loop();
+        uint64_t pageFrame;
+        {
+          RenderLock lock;
+          renderer.clearScreen();
+          renderer.drawText(UI_12_FONT_ID, 30, 40, "A page before sleep");
+          pageFrame = hashBytes(renderer.getFrameBuffer(), renderer.getBufferSize());
+        }
+        activityManager.goToSleep();
+        RenderLock lock;
+        const auto finalFrame = hashBytes(renderer.getFrameBuffer(), renderer.getBufferSize());
+        const bool quickResume = mode == CrossPointSettings::QUICK_RESUME;
+        const bool overlay = mode == CrossPointSettings::OVERLAY;
+        // Transient popups on retained screens restore their pixels in the draw buffer
+        // immediately after refreshing the panel. Other screens keep the popup until final paint.
+        const bool needsCleanBackdrop = overlay || (quickResume && !readerPage);
+        if (!frameAtPreparation || !frameAtExit || (frameAtPreparation == pageFrame) != needsCleanBackdrop)
+          fail("Wrong sleep feedback or damaged backdrop at plugin preparation");
+        if (readerPage && quickResume && (frameAtPreparation != frameAtExit || finalFrame != frameAtExit))
+          fail("Quick Resume must retain its first frame through reader exit");
+        if (mode == CrossPointSettings::READING_STATS_SLEEP &&
+            (frameAtPreparation != frameAtExit || finalFrame == frameAtExit))
+          fail("Reading Stats must paint after reader saves");
+        if (overlay && finalFrame != pageFrame) fail("Page Overlay retained the popup or lost its backdrop");
+      }
+    }
+
+    SETTINGS.sleepScreen = CrossPointSettings::BLANK;
+    if (!activityManager.goToSleep()) fail("Blank sleep frame was not reported as monochrome");
+    RenderLock lock;
+    SETTINGS.shortPwrBtn = CrossPointSettings::SLEEP;
+    SETTINGS.longPwrBtn = CrossPointSettings::TOGGLE_DARK_MODE;
+    mappedInputManager.simulatorInjectRelease(MappedInputManager::Button::Power);
+    if (getPowerButtonAction() != CrossPointSettings::SLEEP) fail("Short Power selected the long-press action");
+    mappedInputManager.simulatorClearInputFrame();
+    SETTINGS.quickResumeSleepScreen = CrossPointSettings::QUICK_RESUME_SLEEP_SCREEN::QUICK_RESUME_NEVER;
+    APP_STATE.openEpubPath.clear();
+    APP_STATE.lastSleepFromReader = false;
+    const char* captures = std::getenv("CROSSINK_SIMULATOR_SMOKE_STATUS_BAR_CAPTURES");
+    for (const bool inverted : {false, true}) {
+      SETTINGS.screenInverted = inverted;
+      for (const auto mode : {CrossPointSettings::OVERLAY, CrossPointSettings::QUICK_RESUME, CrossPointSettings::DARK,
+                              CrossPointSettings::LIGHT, CrossPointSettings::BLANK}) {
+        SETTINGS.sleepScreen = mode;
+        display.setInverted(inverted);
+        renderer.clearScreen();
+        renderer.drawText(UI_12_FONT_ID, 30, 40, "Page Overlay");
+        renderer.drawText(UI_12_FONT_ID, 30, 80, "Keep the current page colors.");
+        SleepActivity sleep(renderer, mappedInputManager, false);
+        sleep.onEnter();
+        const bool retained = mode == CrossPointSettings::OVERLAY || mode == CrossPointSettings::QUICK_RESUME;
+        if (!retained && !sleep.hasMonochromeFrame()) fail("Generated sleep screen lost monochrome classification");
+        if (mode == CrossPointSettings::QUICK_RESUME && sleep.hasMonochromeFrame())
+          fail("Quick Resume must not assume the retained page is monochrome");
+        if (display.isInverted() != (retained && inverted)) fail("Sleep screen changed page colors");
+        if (SETTINGS.screenInverted != inverted) fail("Sleep screen changed the Dark Mode preference");
+        if (mode == CrossPointSettings::OVERLAY && renderer.isPixelBlack(10, 10))
+          fail("Page Overlay changed the logical background");
+        if (captures && mode == CrossPointSettings::OVERLAY) {
+          std::filesystem::create_directories(captures);
+          const auto path = std::filesystem::path(captures) / (inverted ? "overlay-dark.pgm" : "overlay-light.pgm");
+          FILE* image = std::fopen(path.c_str(), "wb");
+          if (!image) fail("Cannot open sleep screen capture");
+          std::fprintf(image, "P5\n%d %d\n255\n", renderer.getScreenWidth(), renderer.getScreenHeight());
+          for (int y = 0; y < renderer.getScreenHeight(); ++y)
+            for (int x = 0; x < renderer.getScreenWidth(); ++x)
+              std::fputc(renderer.isPixelBlack(x, y) != display.isInverted() ? 0 : 255, image);
+          if (std::fclose(image) != 0) fail("Cannot save sleep screen capture");
+        }
+      }
+    }
+    SETTINGS.sleepScreen = CrossPointSettings::OVERLAY;
+    SETTINGS.screenInverted = 1;
+    if (!Storage.writeFile("/sleep.bmp", "invalid bitmap")) fail("Cannot create broken overlay fixture");
+    SleepActivity fallback(renderer, mappedInputManager, false);
+    fallback.onEnter();
+    if (display.isInverted() || SETTINGS.screenInverted != 1)
+      fail("Page Overlay fallback inverted the default sleep screen or changed Dark Mode");
+    SETTINGS.quickResumeSleepScreen = CrossPointSettings::QUICK_RESUME_SLEEP_SCREEN::QUICK_RESUME_AFTER_TIMEOUT;
+    SleepActivity timeout(renderer, mappedInputManager, false, {}, true);
+    timeout.onEnter();
+    if (!display.isInverted()) fail("Timed Quick Resume lost Dark Mode");
+    if (timeout.hasMonochromeFrame()) fail("Timed Quick Resume must preserve unknown retained colors");
+    LOG_INF("SMOKE", "Simulator smoke test passed: sleep screen colors and fallback");
+    std::_Exit(0);
+  }
+
+  void runBookLoadingFeedbackSmoke() {
+    RenderLock lock;
+    BookLoadingFeedback feedback;
+    feedback.start();
+    if (feedback.showIfPending(renderer)) fail("Book loading refreshed before the delay");
+    delay(310);
+    if (!feedback.showIfPending(renderer)) fail("Slow book open omitted loading feedback");
+    captureStatusBarScreen("book-loading-delayed");
+    if (feedback.showIfPending(renderer)) fail("Book loading feedback refreshed twice");
+    const auto frameHash = []() {
+      uint32_t hash = 2166136261U;
+      for (int y = 0; y < renderer.getScreenHeight(); ++y) {
+        for (int x = 0; x < renderer.getScreenWidth(); ++x) {
+          hash = (hash ^ static_cast<uint32_t>(renderer.isPixelBlack(x, y))) * 16777619U;
+        }
+      }
+      return hash;
+    };
+    for (const auto mode : {ReaderOpeningNotice::IndexingOnly, ReaderOpeningNotice::DelayedIndexing}) {
+      feedback.start(mode);
+      if (feedback.showCachedEpubLoading(renderer)) fail("Fast cached EPUB showed Loading");
+      delay(310);
+      if (!feedback.showCachedEpubLoading(renderer)) fail("Slow cached EPUB omitted Loading");
+      const auto loadingFrame = frameHash();
+      if (feedback.showCachedEpubLoading(renderer) || feedback.showIndexing(renderer) || frameHash() != loadingFrame)
+        fail("Cached EPUB opening notice refreshed twice");
+    }
+    feedback.start(ReaderOpeningNotice::DelayedIndexing);
+    feedback.showIndexing(renderer);  // May be deferred, but Indexing still owns feedback.
+    delay(460);
+    if (feedback.showCachedEpubLoading(renderer) || !feedback.showIndexing(renderer))
+      fail("EPUB indexing did not own the opening notice");
+    const auto originalOrientation = renderer.getOrientation();
+    for (const auto orientation : {GfxRenderer::Portrait, GfxRenderer::LandscapeClockwise,
+                                   GfxRenderer::PortraitInverted, GfxRenderer::LandscapeCounterClockwise}) {
+      // EPUBs can wait for their layout check without painting Loading over Home.
+      renderer.setOrientation(orientation);
+      feedback.start(ReaderOpeningNotice::IndexingOnly);
+      delay(310);
+      const uint32_t beforeIndexing = frameHash();
+      if (feedback.showIfPending(renderer) || frameHash() != beforeIndexing) fail("EPUB cache lookup painted Loading");
+      feedback.showIndexing(renderer);
+      char capture[48];
+      snprintf(capture, sizeof(capture), "book-indexing-orientation-%d", static_cast<int>(orientation));
+      captureStatusBarScreen(capture);
+      const uint32_t actualFrame = frameHash();
+      renderer.clearScreen();
+      GUI.drawPopup(renderer, tr(STR_INDEXING));
+      if (actualFrame != frameHash()) fail("Indexing retained pixels from the previous screen");
+      if (feedback.showIfPending(renderer)) fail("Loading replaced Indexing");
+    }
+    renderer.setOrientation(originalOrientation);
+    LOG_INF("SMOKE", "Simulator smoke test passed: delayed book loading and EPUB indexing");
+    std::_Exit(0);
+  }
+
   void tickImpl() {
     mappedInputManager.simulatorClearInputFrame();
+    if (const auto* mode = std::getenv("CROSSINK_SIMULATOR_SMOKE_RECENTS")) {
+      RenderLock lock;
+      const auto& books = RECENT_BOOKS.getBooks();
+      const size_t expected = std::strcmp(mode, "truncated") == 0 ? 2 : RecentBooksStore::MAX_RECENT_BOOKS;
+      if (books.size() != expected) fail("Unexpected legacy Recents count");
+      for (size_t i = 0; i < books.size(); ++i) {
+        if (books[i].path.find("/legacy-" + std::to_string(i) + ".") != 0) fail("Legacy Recents order changed");
+      }
+      if (!EpubReaderCompletionSmokeTest::deferredRecents(std::getenv("CROSSINK_SIMULATOR_SMOKE_BOOK")))
+        fail("Deferred Recents update undid a finished-book removal or lost a restored book");
+      LOG_INF("SMOKE", "Simulator smoke test passed: recent books");
+      std::_Exit(0);
+    }
+    if (std::getenv("CROSSINK_SIMULATOR_SMOKE_BOOK_LOADING")) runBookLoadingFeedbackSmoke();
+    if (std::getenv("CROSSINK_SIMULATOR_SMOKE_SLEEP_SCREEN_COLORS")) {
+      tickSleepScreenColors();
+      return;
+    }
+    if (std::getenv("CROSSINK_SIMULATOR_SMOKE_QUICK_LOCK_TOUCH_RECOVERY")) {
+      // Drive the real main loop with timed raw Up + Down chords at 4, 6 and
+      // 8 seconds via CROSSPOINT_SIM_INPUT_SCRIPT: lock, unlock, then recover.
+      static bool initialized = false;
+      static bool touchDisabled = false;
+      if (!initialized) {
+        if (!deviceUsesGlobalTouchscreenLock()) fail("Quick Lock recovery requires the Picco touch-lock policy");
+        SETTINGS.sideButtonChordAction = static_cast<uint8_t>(ButtonShortcutController::ChordAction::QuickLock);
+        SETTINGS.disableReaderTouchscreen = 0;
+        initialized = true;
+      }
+      const auto now = millis();
+      if (now >= 5000 && !touchDisabled) {
+        SETTINGS.disableReaderTouchscreen = 1;
+        touchDisabled = true;
+      }
+      if (now >= 7000 && now < 8000 && !SETTINGS.disableReaderTouchscreen)
+        fail("Touch recovery took priority over the Quick Lock unlock chord");
+      if (now >= 9000) {
+        if (SETTINGS.disableReaderTouchscreen) fail("Touch recovery did not work after unlocking Quick Lock");
+        LOG_INF("SMOKE", "Simulator smoke test passed: Quick Lock unlock precedes touch recovery");
+        std::_Exit(0);
+      }
+      return;
+    }
+    if (std::getenv("CROSSINK_SIMULATOR_SMOKE_PLUGINS")) {
+      runPluginSmokeTestTick();
+      return;
+    }
 
     if (settleFrames > 0) {
       --settleFrames;
@@ -5353,6 +11092,11 @@ class SimulatorSmokeTest {
         renderCurrentStep(activeStepName);
         activeStepName = nullptr;
       }
+      return;
+    }
+
+    if (std::getenv("CROSSINK_SIMULATOR_SMOKE_FONT_BROWSER_RETURN")) {
+      tickFontBrowserReturn();
       return;
     }
 
@@ -5364,8 +11108,10 @@ class SimulatorSmokeTest {
       tickFilenameFont();
       return;
     }
+    if (tickUpstreamFeatureSmokeTest()) return;
     if (tickAssetDownloadSmokeTest()) return;
     if (tickOpdsCatalogSmokeTest()) return;
+    if (tickBookmarkListSmokeTest()) return;
 
     if (std::getenv("CROSSINK_SIMULATOR_SMOKE_SUPPORT_EXPORT")) {
       tickSupportExport();
@@ -5395,6 +11141,73 @@ class SimulatorSmokeTest {
     switch (step) {
       case SmokeStep::Start:
         LOG_INF("SMOKE", "Starting simulator smoke test");
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_READING_SPEED")) {
+          RenderLock lock;
+          SETTINGS.trackReadingStats = 1;
+          SETTINGS.topReaderStatusBar.slots[ReaderStatusBarConfig::LEFT_FIRST] = ReaderStatusBarItem::SessionWpm;
+          SETTINGS.bottomReaderStatusBar.slots[ReaderStatusBarConfig::LEFT_FIRST] = ReaderStatusBarItem::BookWpm;
+          SETTINGS.uiTheme = CrossPointSettings::DASHBOARD;
+          UITheme::getInstance().reload();
+          step = SmokeStep::Sleep;
+          break;
+        }
+#if CROSSINK_APP_CAP_TOUCH
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_CLIPPING_SELECTION")) {
+          step = SmokeStep::Sleep;  // Open the reader fixture without unrelated startup checks.
+          break;
+        }
+#endif
+        if (const char* scenario = std::getenv("CROSSINK_SIMULATOR_SMOKE_PARAGRAPH_DEFAULTS")) {
+          const std::string_view mode{scenario};
+          const bool useDefaults = mode == "fresh" || mode == "partial";
+          const uint8_t expectedAlignment = useDefaults        ? CrossPointSettings::BOOK_STYLE
+                                            : mode == "legacy" ? CrossPointSettings::RIGHT_ALIGN
+                                            : mode == "binary" ? CrossPointSettings::CENTER_ALIGN
+                                                               : CrossPointSettings::JUSTIFIED;
+          const bool expectedExtraSpacing = !useDefaults;
+          const auto spec = SETTINGS.readerRenderSpec(160, 200);
+          if (spec.paragraphAlignment != expectedAlignment || spec.extraParagraphSpacing != expectedExtraSpacing) {
+            fail("Unexpected paragraph layout after %s boot: alignment=%u extraSpacing=%u", scenario,
+                 static_cast<unsigned>(spec.paragraphAlignment), static_cast<unsigned>(spec.extraParagraphSpacing));
+          }
+          if (!SETTINGS.saveToFile()) fail("Could not save paragraph settings");
+          SETTINGS.paragraphAlignment = CrossPointSettings::LEFT_ALIGN;
+          SETTINGS.extraParagraphSpacing = !expectedExtraSpacing;
+          if (!SETTINGS.loadFromFile() || SETTINGS.paragraphAlignment != expectedAlignment ||
+              static_cast<bool>(SETTINGS.extraParagraphSpacing) != expectedExtraSpacing) {
+            fail("Paragraph settings did not survive the %s save/reload", scenario);
+          }
+          LOG_INF("SMOKE", "Reader paragraph defaults and saved choices passed (%s)", scenario);
+          std::_Exit(0);
+        }
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_DICTIONARY_HINTS")) {
+          RenderLock lock;
+          const auto capture = [&](const std::string& name) { captureStatusBarScreen(name.c_str()); };
+          if (!ScreenCalibrationSmokeTest::dictionaryHints(lock, capture)) fail("Dictionary hint pixels changed");
+          LOG_INF("SMOKE", "Simulator smoke test passed: dictionary hint backgrounds and stale labels");
+          std::_Exit(0);
+        }
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_FRONTLIGHT_TOUCH_RECOVERY")) {
+          verifyFrontlightTouchRecovery();
+          break;
+        }
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_UNICODE_SPACES") ||
+            std::getenv("CROSSINK_SIMULATOR_SMOKE_RULED_LINES")) {
+          const char* book = std::getenv("CROSSINK_SIMULATOR_SMOKE_BOOK");
+          if (!book || !Storage.exists(book)) fail("Reader fixture is missing");
+          if (std::getenv("CROSSINK_SIMULATOR_SMOKE_RULED_LINES")) {
+            SETTINGS.ruledLines = reopenedRuledLayout ? 1 : 0;
+            if (!SETTINGS.saveToFile()) fail("Cannot save ruled line preference");
+          }
+          activityManager.goToReader(book, true);
+          queueStep("Reader fixture", SmokeStep::Reader, 8);
+          break;
+        }
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_READER_TOP_DRAWER")) {
+          activityManager.goToReader(std::getenv("CROSSINK_SIMULATOR_SMOKE_BOOK"), true);
+          queueStep("Reader before top drawer", SmokeStep::Reader, 12);
+          break;
+        }
         if (std::getenv("CROSSINK_SIMULATOR_SMOKE_HOME_SWIPE")) {
           buildHomeSwipeScript();
           step = SmokeStep::ReaderInput;
@@ -5419,12 +11232,20 @@ class SimulatorSmokeTest {
           break;
         }
         if (std::getenv("CROSSINK_READING_TEST_MENU") && Storage.exists("/expected-progress.json")) {
+          const bool recovery = std::getenv("CROSSINK_READING_TEST_COLD") &&
+                                !std::getenv("CROSSINK_READING_TEST_PERCENT_ONLY") &&
+                                !std::getenv("CROSSINK_READING_TEST_REMOTE_CLIPPING");
           if (Storage.exists("/menu-network-checked")) {
             if (!activityManager.isCurrentActivityNamed("Library") || APP_STATE.pendingOverlayResume.valid())
               fail("Completed menu sync did not return to Library");
             // Sync Book reconciled the book, so the position kept for it is gone.
             if (std::getenv("CROSSINK_READING_TEST_MENU_KEPT") && !SyncParked::empty())
               fail("Sync Book left the book's kept position");
+            if (std::getenv("CROSSINK_READING_TEST_COLD")) {
+              const bool expected = recovery && !std::getenv("CROSSINK_READING_TEST_RECOVERY_CANCEL");
+              if (writeProgressSnapshot("/read/unread.epub", "/unread-progress.json") != expected)
+                fail("Unread-book recovery must save only after a valid, confirmed remote position");
+            }
             LOG_INF("SMOKE", "Stats upload transport smoke passed");
             std::_Exit(0);
           }
@@ -5437,6 +11258,11 @@ class SimulatorSmokeTest {
           scriptIndex = 0;
           inputCompletionStep = SmokeStep::StatsUploadEmptyDone;
           inputScript.push_back(render("Selected book combined sync", 100));
+          if (recovery) {
+            if (std::getenv("CROSSINK_READING_TEST_RECOVERY_CANCEL")) addTap(MappedInputManager::Button::Down);
+            addTap(MappedInputManager::Button::Confirm);
+            inputScript.push_back(render("Explicit remote progress recovery", 100));
+          }
           step = SmokeStep::ReaderInput;
           break;
         }
@@ -5446,6 +11272,13 @@ class SimulatorSmokeTest {
           LOG_INF("SMOKE", "Stats upload transport smoke passed");
           std::_Exit(0);
         }
+        if (std::getenv("CROSSINK_STATS_TEST_READER_RESET")) {
+          if (!ReaderMenuOrientationSmokeTest::resetCounters()) fail("Live reader reset lost its counter identity");
+          LOG_INF("SMOKE", "EPUB and XTC live reader counter resets passed");
+          std::_Exit(0);
+        }
+        if (std::getenv("CROSSINK_SYNC_DIAGNOSTICS_CAPTURES") || std::getenv("CROSSINK_PROGRESS_DISCOVERY_TEST"))
+          verifySyncDiagnosticsScreens(renderer, mappedInputManager);
         verifyStatsUploadContract();
         if (prepareReadingUploadSmokeTest()) {
           WiFi.mode(WIFI_STA);
@@ -5696,19 +11529,47 @@ class SimulatorSmokeTest {
           SETTINGS.trackReadingStats = 1;
           WiFi.mode(WIFI_STA);
           WiFi.begin("stats-smoke");
-          activityManager.replaceActivity(std::make_unique<StatsUploadActivity>(renderer, mappedInputManager));
+          activityManager.replaceActivity(std::make_unique<StatsUploadActivity>(
+              renderer, mappedInputManager, std::string{}, StatsUploadActivity::Scope::ReadingStats));
           inputScript.clear();
           scriptIndex = 0;
           inputCompletionStep = SmokeStep::StatsUploadEmptyDone;
           inputScript.push_back(render("Empty Library stats upload confirmation", 5));
           addTap(MappedInputManager::Button::Confirm);
           inputScript.push_back(render("Empty Library stats upload result", 100));
+          inputScript.push_back({ScriptActionType::CaptureMenuNavigation, MappedInputManager::Button::Down,
+                                 "all-time-stats-result", 0, 0, 0});
           addTap(MappedInputManager::Button::Back);
           inputScript.push_back(assertActivity("Home"));
           step = SmokeStep::ReaderInput;
           break;
         }
 #if CROSSINK_SCALABLE_FONTS
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_READER_FONT_LAYOUT")) {
+          sdFontSystem.ensureRegistry();
+          const char* family = std::getenv("CROSSINK_SIMULATOR_SMOKE_FONT_FAMILY");
+          if (!family) fail("Reader Font layout requires a TTF family");
+          std::snprintf(SETTINGS.sdFontFamilyName, sizeof(SETTINGS.sdFontFamilyName), "%s", family);
+          RenderLock lock;
+          if (!ReaderDrawerLayoutSmokeTest::verify(
+                  lock, [&](const std::string& name) { captureStatusBarScreen(name.c_str()); }))
+            fail("Reader Font rows overlapped navigation or became unreachable");
+          LOG_INF("SMOKE", "Simulator smoke test passed: reader font layout");
+          std::_Exit(0);
+        }
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_TEXT_DARKNESS")) {
+          if (!ReaderDrawerLayoutSmokeTest::verifyTextDarkness(
+                  [&](const std::string& name) { captureStatusBarScreen(name.c_str()); }))
+            fail("Text darkness persistence, menu or glyph comparison failed");
+          LOG_INF("SMOKE", "Simulator smoke test passed: text darkness");
+          std::_Exit(0);
+        }
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_CSS_TOGGLE")) {
+          verifyCssToggle();
+          verifyCssPartialRetry();
+          LOG_INF("SMOKE", "Simulator smoke test passed: CSS toggle");
+          std::_Exit(0);
+        }
         if (std::getenv("CROSSINK_SIMULATOR_SMOKE_PUBLISHER_FONTS")) {
           verifyPublisherFonts();
           LOG_INF("SMOKE", "Simulator smoke test passed: publisher fonts");
@@ -5754,9 +11615,48 @@ class SimulatorSmokeTest {
           LOG_INF("SMOKE", "Simulator smoke test passed: font recovery");
           std::_Exit(0);
         }
+#if CROSSINK_APP_CAP_TOUCH
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_SETTINGS_BACK")) {
+          RenderLock lock;
+          const auto capture = [](const std::string& name) { captureStatusBarScreen(name.c_str()); };
+          if (!ReaderDrawerLayoutSmokeTest::verifySettingsBackZones(lock, capture)) fail("Settings back zone failed");
+          LOG_INF("SMOKE", "Simulator smoke test passed: settings back zones");
+          std::_Exit(0);
+        }
+#endif
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_INTERVAL_LAYOUT")) {
+          verifyIntervalLayout();
+          LOG_INF("SMOKE", "Simulator smoke test passed: interval layout");
+          std::_Exit(0);
+        }
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_MENU_ORIENTATION")) {
+          verifyMenuOrientation();
+          LOG_INF("SMOKE", "Simulator smoke test passed: menu orientation");
+          std::_Exit(0);
+        }
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_GESTURE_SHORTCUTS")) {
+          verifyGestureShortcutChanges();
+          verifyReaderControlsSettings();
+          verifyMixedPageGestures();
+          verifySideButtonMigrationAndInput();
+          LOG_INF("SMOKE", "Simulator smoke test passed: gesture shortcuts");
+          std::_Exit(0);
+        }
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_FONT_CACHE_IDENTITY")) {
+          verifyFontCacheIdentity();
+          LOG_INF("SMOKE", "Simulator smoke test passed: font cache identity");
+          std::_Exit(0);
+        }
         if (std::getenv("CROSSINK_SIMULATOR_SMOKE_C3_FONT_SIZES")) {
           verifyBitmapFontSizes();
           LOG_INF("SMOKE", "Simulator smoke test passed: bitmap font sizes");
+          std::_Exit(0);
+        }
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_DICTIONARY_PAGING")) {
+          RenderLock lock;
+          const auto capture = [&](const std::string& name) { captureStatusBarScreen(name.c_str()); };
+          if (!DictionaryPagingSmokeTest::run(lock, capture)) fail("Dictionary power-button paging failed");
+          LOG_INF("SMOKE", "Simulator smoke test passed: dictionary power-button paging");
           std::_Exit(0);
         }
         if (std::getenv("CROSSINK_SIMULATOR_SMOKE_DICTIONARY")) verifyDictionaryElisions();
@@ -5777,6 +11677,13 @@ class SimulatorSmokeTest {
           LOG_INF("SMOKE", "Simulator smoke test passed: chapter percentage");
           std::_Exit(0);
         }
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_CENTERED_STATUS_BAR")) {
+          RenderLock lock;
+          const auto capture = [&](const std::string& name) { captureStatusBarScreen(name.c_str()); };
+          if (!StatusBarFeatureSmokeTest::centeredBar(lock, capture)) fail("Centered status bar settings failed");
+          LOG_INF("SMOKE", "Simulator smoke test passed: centered status bar");
+          std::_Exit(0);
+        }
         if (std::getenv("CROSSINK_SIMULATOR_SMOKE_STATUS_BAR_FEATURE")) {
           verifyStatusBarFeature();
           LOG_INF("SMOKE", "Simulator smoke test passed: status bar feature");
@@ -5794,6 +11701,8 @@ class SimulatorSmokeTest {
           queueStep("Display status bar editor", SmokeStep::StatusBarEditor, 4);
           break;
         }
+
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_HOME_COVER_MENUS")) verifyHomeCoverMenus();
 
         if (std::getenv("CROSSINK_SIMULATOR_SMOKE_HOME_THEMES")) {
           if (!mappedInputManager.hasHomeKey() || !mappedInputManager.hasTouchHardware())
@@ -5814,9 +11723,27 @@ class SimulatorSmokeTest {
         if (std::getenv("CROSSINK_SIMULATOR_SMOKE_FRONTLIGHT_LAYOUT")) {
           if (!mappedInputManager.hasHomeKey() || !mappedInputManager.hasTouchHardware())
             fail("Frontlight layout regression requires the X4 Pro simulator");
-          activityManager.replaceActivity(std::make_unique<HomeActivity>(renderer, mappedInputManager));
-          queueStep("Frontlight layout Home", SmokeStep::FrontlightLayout, 4);
+          activityManager.goToReader(std::getenv("CROSSINK_SIMULATOR_SMOKE_BOOK"), true);
+          queueStep("Frontlight layout reader", SmokeStep::FrontlightLayout, 12);
           break;
+        }
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_CHARGE_PREPARATION")) {
+          verifyChargePreparation();
+          std::_Exit(0);
+        }
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_WIFI_POWER")) {
+          verifyWifiTransmitPowerSettings();
+          std::_Exit(0);
+        }
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_IMAGE_DISPLAY")) {
+          if (!ReaderDrawerLayoutSmokeTest::verifyImageDisplay(captureStatusBarScreen))
+            fail("Combined image display settings, reader choices or persistence failed");
+          LOG_INF("SMOKE", "Simulator smoke test passed: combined image display settings and persistence");
+          std::_Exit(0);
+        }
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_TILT_SETTINGS")) {
+          verifyTiltPageTurnSettings();
+          std::_Exit(0);
         }
         if (std::getenv("CROSSINK_SIMULATOR_SMOKE_ROTATE_SHORTCUTS")) {
           verifyRotateShortcutPickers();
@@ -6253,43 +12180,6 @@ class SimulatorSmokeTest {
         break;
 
       case SmokeStep::Home:
-        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_BOOK_LOADING")) {
-          RenderLock lock;
-          BookLoadingFeedback feedback;
-          feedback.start();
-          if (!feedback.showIfPending(renderer)) fail("Book open omitted immediate loading feedback");
-          captureStatusBarScreen("book-loading-immediate");
-          if (feedback.showIfPending(renderer)) fail("Book loading feedback refreshed twice");
-          const auto frameHash = []() {
-            uint32_t hash = 2166136261U;
-            for (int y = 0; y < renderer.getScreenHeight(); ++y) {
-              for (int x = 0; x < renderer.getScreenWidth(); ++x) {
-                hash = (hash ^ static_cast<uint32_t>(renderer.isPixelBlack(x, y))) * 16777619U;
-              }
-            }
-            return hash;
-          };
-          const auto originalOrientation = renderer.getOrientation();
-          for (const auto orientation : {GfxRenderer::Portrait, GfxRenderer::LandscapeClockwise,
-                                         GfxRenderer::PortraitInverted, GfxRenderer::LandscapeCounterClockwise}) {
-            // Reproduce the old handoff: portrait Loading followed by rotated Indexing.
-            renderer.setOrientation(GfxRenderer::Portrait);
-            feedback.start();
-            feedback.showIfPending(renderer);
-            renderer.setOrientation(orientation);
-            feedback.showIndexing(renderer);
-            char capture[48];
-            snprintf(capture, sizeof(capture), "book-indexing-orientation-%d", static_cast<int>(orientation));
-            captureStatusBarScreen(capture);
-            const uint32_t actualFrame = frameHash();
-            renderer.clearScreen();
-            GUI.drawPopup(renderer, tr(STR_INDEXING));
-            if (actualFrame != frameHash()) fail("Indexing retained pixels from the previous notice");
-            if (feedback.showIfPending(renderer)) fail("Loading replaced Indexing");
-          }
-          renderer.setOrientation(originalOrientation);
-          LOG_INF("SMOKE", "Immediate book loading feedback passed");
-        }
         activityManager.goToFileBrowser("/books");
         queueStep("File Browser", SmokeStep::FileBrowser);
         break;
@@ -6593,6 +12483,9 @@ class SimulatorSmokeTest {
           if (std::getenv("CROSSINK_READING_TEST_FEED")) {
             // Incremental Sync Folder: the first walk prepared /read, so this run
             // pulls the change feed and pushes only the book marked pending.
+            if (std::getenv("CROSSINK_READING_TEST_PROGRESS_SNAPSHOT") &&
+                !writeProgressSnapshot("/read/first.epub", "/progress-before-pull.json"))
+              fail("Cannot read the progress slot before change-feed pull");
             if (!Storage.writeFile("/second-sync-started", "1")) fail("Cannot mark second sync");
             if (!SyncPending::mark("/read/sub/second.EPUB", SyncPending::PROGRESS_BIT))
               fail("Cannot mark book progress pending");
@@ -6638,10 +12531,14 @@ class SimulatorSmokeTest {
         }
         if (std::getenv("CROSSINK_READING_TEST_STATS_ENTRY") && !statsParentHandlerRan)
           fail("Reading Stats parent handler did not run before the sync replaced the stack");
+        if (std::getenv("CROSSINK_READING_TEST_PROGRESS_SNAPSHOT") && !writeProgressSnapshot("/read/first.epub"))
+          fail("Cannot read the winning saved progress slot");
         LOG_INF("SMOKE", "Stats upload transport smoke passed");
         std::_Exit(0);
 
       case SmokeStep::KeptPositionDone: {
+        if (std::getenv("CROSSINK_READING_TEST_PROGRESS_SNAPSHOT") && !writeProgressSnapshot("/read/first.epub"))
+          fail("Cannot read the winning saved progress slot");
         const bool prepared = std::strcmp(std::getenv("CROSSINK_READING_TEST_OPEN_KEPT"), "unprepared") != 0;
         // Offered (and settled either way) only inside a prepared scope.
         if (SyncParked::empty() != prepared) fail("Kept position not settled as expected");
@@ -6823,6 +12720,8 @@ class SimulatorSmokeTest {
           SETTINGS.orientation = CrossPointSettings::LANDSCAPE_CCW;
           LOG_INF("SMOKE", "Opening smoke reader in landscape");
         }
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_NEXT_CHAPTER_PREFETCH"))
+          SETTINGS.indexingMethod = CrossPointSettings::INDEXING_INCREMENTAL;
         activityManager.goToReader(bookPath, true);
         queueStep("Reader", SmokeStep::Reader, 8);
         break;
@@ -6831,6 +12730,73 @@ class SimulatorSmokeTest {
       case SmokeStep::Reader:
         if (std::getenv("CROSSINK_SIMULATOR_SMOKE_CJK_DICTIONARY")) {
           if (CjkDictionarySmokeTest::tick()) std::_Exit(0);
+          break;
+        }
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_READING_SPEED")) {
+          static uint32_t expected = 0;
+          enum class SpeedSmoke { Read, OpenStatsFromHome, CheckHomeStats, VerifyPersistence, ReadAgain, CheckSleep };
+          static auto speedStep = SpeedSmoke::Read;
+          if (speedStep == SpeedSmoke::Read) {
+            if (EpubReaderCompletionSmokeTest::readingSpeed(expected, captureStatusBarScreen)) {
+              captureStatusBarScreen("estimated-reading-speed");
+              speedStep = SpeedSmoke::OpenStatsFromHome;
+              activityManager.goHome();
+            }
+          } else if (speedStep == SpeedSmoke::CheckHomeStats && activityManager.isCurrentActivityNamed("BookStats")) {
+            const char* bookPath = std::getenv("CROSSINK_SIMULATOR_SMOKE_BOOK");
+            if (!EpubReaderCompletionSmokeTest::homeReadingStatsMatches(bookPath, expected))
+              fail("Reading Stats opened from Home did not use the Dashboard reading speed");
+            if (activityManager.requestUpdateAndWait() != RequestUpdateResult::Rendered)
+              fail("Reading Stats opened from Home did not render");
+            captureStatusBarScreen("home-per-book-estimated-reading-speed");
+            speedStep = SpeedSmoke::VerifyPersistence;
+            activityManager.goHome();
+          } else if (speedStep == SpeedSmoke::ReadAgain) {
+            if (EpubReaderCompletionSmokeTest::readingSpeedAfterReopen(expected)) {
+              activityManager.goToSleep();
+              speedStep = SpeedSmoke::CheckSleep;
+            }
+          } else if (activityManager.isCurrentActivityNamed("Home") ||
+                     (speedStep == SpeedSmoke::CheckSleep && activityManager.isCurrentActivityNamed("Sleep"))) {
+            const char* bookPath = std::getenv("CROSSINK_SIMULATOR_SMOKE_BOOK");
+            if (!bookPath) fail("Reading speed fixture has no book path");
+            const auto cachePath = Epub::cachePathForFilePath(bookPath, "/.crosspoint");
+            if (BookReadingStats::load(cachePath).readingSpeed.wordsPerMinute() != expected ||
+                BookReadingStats::load(Epub::cachePathForFilePath("/other-book.epub", "/.crosspoint"))
+                        .readingSpeed.wordsPerMinute() != 0)
+              fail("Reading speed was not saved to the right book's stats");
+            if (speedStep != SpeedSmoke::CheckSleep &&
+                activityManager.requestUpdateAndWait() != RequestUpdateResult::Rendered)
+              fail("Dashboard did not render the reading speed fixture");
+            if (speedStep == SpeedSmoke::OpenStatsFromHome) {
+              captureStatusBarScreen("dashboard-estimated-reading-speed");
+              speedStep = SpeedSmoke::CheckHomeStats;
+              EpubReaderCompletionSmokeTest::openHomeReadingStats();
+              break;
+            }
+            if (speedStep == SpeedSmoke::VerifyPersistence) {
+              speedStep = SpeedSmoke::ReadAgain;
+              activityManager.goToReader(bookPath, true);
+              break;
+            }
+            LOG_INF("SMOKE", "Simulator smoke test passed: cumulative EPUB reading speed after sleep (%lu WPM)",
+                    static_cast<unsigned long>(expected));
+            std::_Exit(0);
+          }
+          break;
+        }
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_NEXT_CHAPTER_PREFETCH")) {
+          if (!activityManager.isCurrentActivityNamed("EpubReader")) fail("Chapter prefetch test requires EPUB reader");
+          const auto result = EpubReaderCompletionSmokeTest::nextChapterPrefetch(
+              *static_cast<EpubReaderActivity*>(activityManager.simulatorCurrentActivity()));
+          if (!result) break;
+          if (!*result) fail("Next chapter prefetch did not yield to input and reuse a readable partial");
+          LOG_INF("SMOKE", "Simulator smoke test passed: next chapter prefetch");
+          std::_Exit(0);
+        }
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_READER_TOP_DRAWER")) {
+          buildReaderTopDrawerScript();
+          step = SmokeStep::ReaderInput;
           break;
         }
 #if CROSSINK_APP_CAP_TOUCH
@@ -6842,14 +12808,100 @@ class SimulatorSmokeTest {
           break;
         }
 #endif
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_RULED_LINES")) {
+          auto* reader = activityManager.simulatorCurrentActivity();
+          if (!reader || !reader->isReaderActivity()) fail("Expected a reader page for ruled lines");
+          static std::vector<uint8_t> rulePixels;
+          static size_t clippingsBefore;
+          if (!rulePixels.empty()) {
+            RenderLock lock;
+            if (CLIPPINGS.clippingCount() != clippingsBefore + 1) fail("Ruled page clipping was not saved");
+            const auto* frame = renderer.getFrameBuffer();
+            for (size_t i = 0; i < rulePixels.size(); ++i)
+              if (frame[i] & rulePixels[i]) fail("Saved clipping erased ruled line pixels");
+            captureStatusBarScreen("ruled-lines-after-clipping");
+            LOG_INF("SMOKE", "Simulator smoke test passed: ruled lines after clipping");
+            std::_Exit(0);
+          }
+          const auto fontRows = buildReaderFontSettingsList(getSettingsList());
+          auto ruled = std::find_if(fontRows.begin(), fontRows.end(),
+                                    [](const auto& row) { return row.nameId == StrId::STR_RULED_LINES; });
+          if (ruled == fontRows.end() || ruled - fontRows.begin() < 2 ||
+              (ruled - 1)->nameId != StrId::STR_GUIDE_READING || (ruled - 2)->nameId != StrId::STR_FOCUS_READING)
+            fail("Expected Focus Reading, Guide Dots and Ruled Lines together in Font Options");
+          if (!reopenedRuledLayout) {
+            {
+              RenderLock lock;
+              captureStatusBarScreen("ruled-lines-0");
+            }
+            reopenedRuledLayout = true;
+            activityManager.goHome();
+            queueStep("Home before enabling ruled lines", SmokeStep::Start, 8);
+            break;
+          }
+          size_t previousInk = 0;
+          const auto position = reader->getScreenshotInfo();
+          for (uint8_t level = 1; level <= 3; ++level) {
+            {
+              RenderLock lock;
+              SETTINGS.ruledLines = level;
+              if (!SETTINGS.saveToFile()) fail("Cannot save ruled lines");
+              SETTINGS.ruledLines = 255;
+              SETTINGS.loadFromFile();
+              if (SETTINGS.ruledLines != level) fail("Ruled line setting did not persist");
+            }
+            if (reader->requestUpdateAndWait() != RequestUpdateResult::Rendered) fail("Reader redraw was rejected");
+            RenderLock lock;
+            const auto current = reader->getScreenshotInfo();
+            if (current.currentPage != position.currentPage || current.totalPages != position.totalPages)
+              fail("Changing ruled line shade changed pagination");
+            size_t ink = 0;
+            for (int y = 0; y < renderer.getScreenHeight(); ++y)
+              for (int x = 0; x < renderer.getScreenWidth(); ++x) ink += renderer.isPixelBlack(x, y);
+            if (ink <= previousInk) fail("Ruled line shade %u did not add ink", level);
+            if (reader->isEpubReaderActivity()) {
+              const auto* frame = renderer.getFrameBuffer();
+              if (level == 1) rulePixels.assign(frame, frame + renderer.getBufferSize());
+              if (level == 3) {
+                // Track the extra dots between the light and dark shades on the same layout.
+                for (size_t i = 0; i < rulePixels.size(); ++i) rulePixels[i] &= ~frame[i];
+              }
+            }
+            previousInk = ink;
+            captureStatusBarScreen(("ruled-lines-" + std::to_string(level)).c_str());
+          }
+          if (reader->isEpubReaderActivity()) {
+            clippingsBefore = CLIPPINGS.clippingCount();
+            if (!reader->handleShortcutAction(CrossPointSettings::CREATE_CLIPPING)) fail("Cannot start clipping");
+            inputScript = {render("Select text on ruled page", 5), assertActivity("ClipSelection")};
+            scriptIndex = 0;
+            addTap(MappedInputManager::Button::Confirm);
+            addTap(MappedInputManager::Button::Right);
+            addTap(MappedInputManager::Button::Confirm);
+            // Inspect the normal return from clipping without forcing an extra reader redraw.
+            inputScript.push_back(assertActivity("EpubReader"));
+            inputCompletionStep = SmokeStep::Reader;
+            step = SmokeStep::ReaderInput;
+            break;
+          }
+          LOG_INF("SMOKE", "Simulator smoke test passed: ruled lines");
+          std::_Exit(0);
+        }
         if (!activityManager.isCurrentActivityNamed("EpubReader")) fail("Completion test requires EPUB reader");
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_UNICODE_SPACES")) {
+          RenderLock lock;
+          captureStatusBarScreen("unicode-spaces-reader");
+          LOG_INF("SMOKE", "Simulator smoke test passed: Unicode spaces and EPUB rendering");
+          std::_Exit(0);
+        }
 #if !CROSSINK_SCALABLE_FONTS
         if (!EpubReaderCompletionSmokeTest::fontReload(
                 *static_cast<EpubReaderActivity*>(activityManager.simulatorCurrentActivity())))
           fail("Bitmap font reload lost live section or reading position");
 #endif
         if (!EpubReaderCompletionSmokeTest::run(
-                *static_cast<EpubReaderActivity*>(activityManager.simulatorCurrentActivity()))) {
+                *static_cast<EpubReaderActivity*>(activityManager.simulatorCurrentActivity()),
+                captureStatusBarScreen)) {
           fail("EPUB completion shortcut regression");
         }
         queueStep("Completion shortcut returned Home", SmokeStep::CompletionReturnedHome);
@@ -6907,6 +12959,17 @@ class SimulatorSmokeTest {
           if (!EpubReaderCompletionSmokeTest::openStatusSettings(reader)) fail("Repeated reader status edit failed");
           queueStep("Repeated reader status settings", SmokeStep::StatusBarReaderSettings, 4);
         } else {
+          if (!EpubReaderCompletionSmokeTest::turnDuringRelayout(reader, false) ||
+              (mappedInputManager.hasTouchHardware() &&
+               !EpubReaderCompletionSmokeTest::turnDuringRelayout(reader, true))) {
+            fail("EPUB lost the first page turn during relayout");
+          }
+#if CROSSINK_APP_CAP_TOUCH
+          if (mappedInputManager.hasTouchHardware() && !EpubReaderCompletionSmokeTest::deferFootnoteWhileBusy(reader)) {
+            fail("EPUB treated a footnote tap during rendering as a page turn");
+          }
+#endif
+          LOG_INF("SMOKE", "EPUB page turns queued during relayout passed");
           LOG_INF("SMOKE", "EPUB repeated hide/show, actual Settings return and text-anchor reflow passed");
           buildReaderInputScript();
           step = SmokeStep::ReaderInput;
@@ -6924,18 +12987,27 @@ class SimulatorSmokeTest {
 
       case SmokeStep::FrontlightLayout: {
         // Both scales, all four orientations, and all eight themes, with and
-        // without the additional reader progress row.
-        if (frontlightLayoutPass == 128) {
-          LOG_INF("SMOKE", "Frontlight layout: 128 scale/orientation/theme/context combinations passed");
-          step = SmokeStep::Done;
+        // without the reader progress row. Exercise both handle swipes and taps.
+        if (frontlightLayoutPass == 256) {
+          LOG_INF("SMOKE", "Frontlight layout: 256 layout and dismissal combinations passed");
+          FrontlightPanelContext context;
+          context.activeReaderBook = true;
+          activityManager.pushActivity(
+              std::make_unique<FrontlightPanelActivity>(renderer, mappedInputManager, std::move(context)));
+          inputScript = {render("Frontlight before explicit Home", 4), homeTap(), render("Frontlight explicit Home", 8),
+                         assertActivity("Home")};
+          scriptIndex = 0;
+          inputCompletionStep = SmokeStep::Done;
+          step = SmokeStep::ReaderInput;
           break;
         }
+        const unsigned layoutCase = frontlightLayoutPass % 128;
         {
           RenderLock lock;
           SETTINGS.uiScale =
-              (frontlightLayoutPass / 64) ? CrossPointSettings::UI_SCALE_LARGE : CrossPointSettings::UI_SCALE_SMALL;
-          SETTINGS.uiTheme = (frontlightLayoutPass / 8) % 8;
-          renderer.setOrientation(static_cast<GfxRenderer::Orientation>((frontlightLayoutPass / 2) % 4));
+              (layoutCase / 64) ? CrossPointSettings::UI_SCALE_LARGE : CrossPointSettings::UI_SCALE_SMALL;
+          SETTINGS.uiTheme = (layoutCase / 8) % 8;
+          renderer.setOrientation(static_cast<GfxRenderer::Orientation>((layoutCase / 2) % 4));
           UITheme::getInstance().reload();
         }
         FrontlightPanelContext context;
@@ -6985,8 +13057,14 @@ class SimulatorSmokeTest {
         }
         const int x = handle.x + handle.width / 2;
         const int y = handle.y + handle.height / 2;
-        inputScript = {touchDown(x, y), touchRelease(x, y), render("Frontlight closed by visible handle", 4),
-                       assertActivity("Home")};
+        if (frontlightLayoutPass < 128) {
+          const int endY = std::max(0, y - renderer.getScreenHeight() / 3);
+          inputScript = {touchDown(x, y), touchMove(x, endY), touchRelease(x, endY),
+                         render("Frontlight closed by handle swipe", 4), assertActivity("EpubReader")};
+        } else {
+          inputScript = {touchDown(x, y), touchRelease(x, y), render("Frontlight closed by visible handle", 4),
+                         assertActivity("EpubReader")};
+        }
         scriptIndex = 0;
         ++frontlightLayoutPass;
         inputCompletionStep = SmokeStep::FrontlightLayout;
@@ -7199,6 +13277,45 @@ class SimulatorSmokeTest {
 
   unsigned statusBarReaderPass = 0;
 
+  void buildReaderTopDrawerScript() {
+#if CROSSINK_APP_CAP_TOUCH
+    if (!mappedInputManager.hasTouchHardware()) fail("Reader drawers require touch hardware");
+    inputScript.clear();
+    scriptIndex = 0;
+    inputCompletionStep = SmokeStep::Done;
+    const int width = renderer.getScreenWidth();
+    const int height = renderer.getScreenHeight();
+    const auto swipe = [&](const int startY, const int endY) {
+      inputScript.push_back(touchDown(width / 2, startY));
+      inputScript.push_back(touchMove(width / 2, endY));
+      inputScript.push_back(touchRelease(width / 2, endY));
+      inputScript.push_back(render("Reader drawer swipe", 4));
+    };
+    inputScript.push_back(assertActivity("EpubReader"));
+    swipe(height / 3, height * 2 / 3);
+    inputScript.push_back(assertActivity("FrontlightPanel"));
+    inputScript.push_back(
+        {ScriptActionType::CaptureMenuNavigation, MappedInputManager::Button::Down, "reader-top-drawer", 0, 0, 0});
+    inputScript.push_back(touchDown(width / 2, height - 40));
+    inputScript.push_back(touchRelease(width / 2, height - 40));
+    inputScript.push_back(render("Reader after top drawer dismissal", 4));
+    inputScript.push_back(assertActivity("EpubReader"));
+    swipe(height * 2 / 3, height / 3);
+    inputScript.push_back(assertActivity("EpubReaderDrawer"));
+    addTap(MappedInputManager::Button::Back);
+    inputScript.push_back(render("Reader after bottom drawer dismissal", 4));
+    inputScript.push_back(assertActivity("EpubReader"));
+    swipe(height / 3, height * 2 / 3);
+    inputScript.push_back(assertActivity("FrontlightPanel"));
+    inputScript.push_back(
+        {ScriptActionType::TouchReaderTopDrawerHome, MappedInputManager::Button::Back, nullptr, 0, 0, 0});
+    inputScript.push_back(render("Home from top drawer header", 8));
+    inputScript.push_back(assertActivity("Home"));
+#else
+    fail("Reader drawers require a touch simulator");
+#endif
+  }
+
   void buildHomeSwipeScript() {
 #if CROSSINK_APP_CAP_TOUCH
     if (!mappedInputManager.hasTouchHardware()) fail("Home swipe checks require a touch simulator");
@@ -7213,6 +13330,47 @@ class SimulatorSmokeTest {
       inputScript.push_back(touchRelease(width / 2, endY));
       inputScript.push_back(render("Home swipe result", 4));
     };
+    // Back must win over row-reveal gestures, including in empty folders and pickers.
+    if (!Storage.mkdir("/books/back-swipe/empty", true)) fail("Failed to create browser Back swipe fixture");
+    const auto openBrowser = [&](const char* path, FileBrowserActivity::Mode mode) {
+      inputScript.push_back({ScriptActionType::OpenBackSwipeBrowser, MappedInputManager::Button::Back, path, 0,
+                             static_cast<int>(mode), 0});
+      inputScript.push_back(render("Browser before back swipe", 4));
+    };
+    const auto checkBrowser = [&](const char* path, bool revealed = false) {
+      inputScript.push_back(
+          {ScriptActionType::AssertBackSwipeBrowser, MappedInputManager::Button::Back, path, 0, revealed ? 1 : 0, 0});
+    };
+    const auto horizontalSwipe = [&](int startX, int endX, int y) {
+      inputScript.push_back(touchDown(startX, y));
+      inputScript.push_back(touchMove(endX, y));
+      inputScript.push_back(touchRelease(endX, y));
+      inputScript.push_back(render("Browser after horizontal swipe", 4));
+    };
+    for (const auto mode : {FileBrowserActivity::Mode::Books, FileBrowserActivity::Mode::PickFirmware,
+                            FileBrowserActivity::Mode::PickDirectory}) {
+      openBrowser("/books/back-swipe/empty", mode);
+      horizontalSwipe(8, width / 2, height / 2);
+      checkBrowser("/books/back-swipe");
+      horizontalSwipe(8, width / 2, height / 2);
+      checkBrowser("/books");
+      openBrowser("/", mode);
+      horizontalSwipe(8, width / 2, height / 2);
+      inputScript.push_back(assertActivity("Home"));
+    }
+    openBrowser("/books/back-swipe", FileBrowserActivity::Mode::Books);
+    const int rowY = TouchHeaderBackButton::contentTop(renderer, mappedInputManager) +
+                     UITheme::getInstance().getMetrics().verticalSpacing + 24;
+    horizontalSwipe(width / 3, width * 3 / 4, rowY);
+    checkBrowser("/books/back-swipe");  // Ordinary right swipe only closes a reveal.
+    horizontalSwipe(width * 3 / 4, width / 3, rowY);
+    checkBrowser("/books/back-swipe", true);
+    horizontalSwipe(width / 3, width * 3 / 4, rowY);
+    checkBrowser("/books/back-swipe");
+    horizontalSwipe(width * 3 / 4, width / 3, rowY);
+    checkBrowser("/books/back-swipe", true);
+    horizontalSwipe(width / 8, width / 2, rowY);
+    checkBrowser("/books");  // Edge Back navigates even while a delete action is revealed.
     const char* screens[] = {"Settings",     "FileBrowser",       "About",
                              "ReleaseNotes", "StatusBarSettings", "FileBrowserSettings"};
     for (int screen = 0; screen < 6; ++screen) {
@@ -7230,8 +13388,21 @@ class SimulatorSmokeTest {
       swipe(height / 3, height * 3 / 4);
       inputScript.push_back(assertActivity(screens[screen]));
       swipe(height - 8, height * 2 / 3);
-      inputScript.push_back(assertActivity("Home"));
+      // Release Notes reserves vertical swipes for paging, including its bottom actions.
+      inputScript.push_back(assertActivity(screen == 3 ? "ReleaseNotes" : "Home"));
     }
+    if (!Storage.writeFile("/books/home-swipe.txt", "TXT bottom-edge Home swipe regression.\n"))
+      fail("Failed to write TXT Home swipe fixture");
+    inputScript.push_back({ScriptActionType::OpenHomeSwipeScreen, MappedInputManager::Button::Back, nullptr, 0, 6, 0});
+    inputScript.push_back(render("TXT before Home swipe regression", 12));
+    inputScript.push_back(assertActivity("TxtReader"));
+    addTap(MappedInputManager::Button::Confirm);
+    inputScript.push_back(render("TXT without sharing popup", 4));
+    inputScript.push_back(assertActivity("TxtReader"));
+    swipe(height * 3 / 4, height / 3);
+    inputScript.push_back(assertActivity("TxtReader"));
+    swipe(height - 8, height * 2 / 3);
+    inputScript.push_back(assertActivity("Home"));
     inputScript.push_back(openSmokeBook());
     inputScript.push_back(render("Reader before Home swipe regression", 12));
     inputScript.push_back(assertActivity("EpubReader"));
@@ -7340,6 +13511,7 @@ class SimulatorSmokeTest {
         inputScript.push_back(touchDown(width / (static_cast<int>(READER_DRAWER_TAB_COUNT) * 2), tabY));
         inputScript.push_back(touchRelease(width / (static_cast<int>(READER_DRAWER_TAB_COUNT) * 2), tabY));
         addTap(MappedInputManager::Button::Confirm);
+        addTap(mappedInputManager.menuButton(MappedInputManager::Button::Down));
         addTap(mappedInputManager.menuButton(MappedInputManager::Button::Down));
         addTap(mappedInputManager.menuButton(MappedInputManager::Button::Down));
         addTap(MappedInputManager::Button::Confirm);
@@ -7492,13 +13664,15 @@ class SimulatorSmokeTest {
         inputScript.push_back(touchMove(width / 2, height * 3 / 4));
         inputScript.push_back(touchRelease(width / 2, height * 3 / 4));
       } else {
-        // Sticky uses the same vertical gesture split as X4 Pro: swipe down
-        // opens reader details/actions and swipe up opens the bottom menu.
+        // Touch readers without a Home key use the same vertical gesture split:
+        // swipe down opens reader details/actions and swipe up opens the bottom menu.
         inputScript.push_back(touchDown(width / 2, 8));
         inputScript.push_back(touchMove(width / 2, height / 4));
         inputScript.push_back(touchRelease(width / 2, height / 4));
-        inputScript.push_back(render("Sticky Reader Details opened from touch gesture", 4));
+        inputScript.push_back(render("Reader details opened from touch gesture", 4));
         inputScript.push_back(assertActivity("FrontlightPanel"));
+        inputScript.push_back({ScriptActionType::CaptureMenuNavigation, MappedInputManager::Button::Down,
+                               "reader-details-drawer", 0, 0, 0});
         inputScript.push_back(touchDown(20, height / 3));
         inputScript.push_back(touchMove(20, 8));
         inputScript.push_back(touchRelease(20, 8));
@@ -7676,6 +13850,15 @@ class SimulatorSmokeTest {
     addTap(menuDown);
     inputScript.push_back(render("Reader Menu Down moves row focus", 3));
     inputScript.push_back(assertReaderMenu(ReaderDrawerTab::Font, ReaderDrawerPane::Root, 1));
+    const int lastFontRow = makeReaderDrawerCatalog({})[static_cast<size_t>(ReaderDrawerTab::Font)].count - 1;
+    for (int row = 2; row <= lastFontRow; ++row) addTap(menuDown);
+    inputScript.push_back(render("Reading aids in Font", 3));
+    inputScript.push_back(assertReaderMenu(ReaderDrawerTab::Font, ReaderDrawerPane::Root, lastFontRow));
+    inputScript.push_back({ScriptActionType::CaptureMenuNavigation, menuDown, "reader-font-reading-aids", 0, 0, 0});
+    addTap(MappedInputManager::Button::Confirm);
+    inputScript.push_back(render("Ruled Lines choices", 3));
+    inputScript.push_back(assertReaderMenu(ReaderDrawerTab::Font, ReaderDrawerPane::EnumOptions, 0));
+    addTap(MappedInputManager::Button::Back);
     addTap(menuRight);
     inputScript.push_back(render("Reader Menu Right switches tab while a row is focused", 3));
     inputScript.push_back(assertReaderMenu(ReaderDrawerTab::Layout, ReaderDrawerPane::Root, 0));
@@ -8020,6 +14203,19 @@ class SimulatorSmokeTest {
         }
 #endif
         break;
+      case ScriptActionType::OpenBackSwipeBrowser:
+        activityManager.replaceActivity(std::make_unique<FileBrowserActivity>(
+            renderer, mappedInputManager, action.label, static_cast<FileBrowserActivity::Mode>(action.x)));
+        break;
+      case ScriptActionType::AssertBackSwipeBrowser: {
+        const auto* browser = dynamic_cast<FileBrowserActivity*>(activityManager.simulatorCurrentActivity());
+        if (!browser || browser->simulatorFolderPath() != action.label ||
+            browser->simulatorDeleteRevealed() != (action.x != 0) || browser->simulatorTouchActive())
+          fail("Browser Back/reveal/press mismatch: expected %s, revealed=%d", action.label, action.x);
+        RenderLock lock;
+        captureStatusBarScreen(action.x ? "browser-delete-revealed" : "browser-back-restored");
+        break;
+      }
       case ScriptActionType::OpenHomeSwipeScreen:
         switch (action.x) {
           case 0:
@@ -8042,6 +14238,9 @@ class SimulatorSmokeTest {
           case 5:
             activityManager.pushActivity(std::make_unique<SettingsActivity>(renderer, mappedInputManager, false, true,
                                                                             SettingsActivity::View::FileBrowser));
+            break;
+          case 6:
+            activityManager.goToReader("/books/home-swipe.txt", true);
             break;
         }
         break;
@@ -8072,6 +14271,18 @@ class SimulatorSmokeTest {
           mappedInputManager.simulatorInjectTouchDown(handle.x + handle.width / 2, handle.y + handle.height / 2);
         } else {
           fail("No visible drawer handle for touch gesture");
+        }
+#endif
+        break;
+      case ScriptActionType::TouchReaderTopDrawerHome:
+#if CROSSINK_APP_CAP_TOUCH
+        if (auto* panel = dynamic_cast<FrontlightPanelActivity*>(activityManager.simulatorCurrentActivity())) {
+          const auto hit = panel->simulatorHomeButtonRect();
+          mappedInputManager.simulatorInjectTouchDown(hit.x + hit.width / 2, hit.y + hit.height / 2);
+          inputScript.insert(inputScript.begin() + scriptIndex,
+                             touchRelease(hit.x + hit.width / 2, hit.y + hit.height / 2));
+        } else {
+          fail("No reader top drawer for Home action");
         }
 #endif
         break;
@@ -8151,6 +14362,12 @@ class SimulatorSmokeTest {
       }
       case ScriptActionType::AssertActivity:
         if (!activityManager.isCurrentActivityNamed(action.label)) fail("Expected current activity: %s", action.label);
+        if (std::getenv("CROSSINK_SIMULATOR_SMOKE_READER_TOP_DRAWER")) {
+          if (auto* panel = dynamic_cast<FrontlightPanelActivity*>(activityManager.simulatorCurrentActivity())) {
+            if (panel->simulatorShowsReaderDetails() == Frontlight.present())
+              fail("Reader top drawer did not match frontlight capability");
+          }
+        }
         if (std::getenv("CROSSINK_SIMULATOR_SMOKE_HOME_SWIPE")) {
           RenderLock lock;
           captureStatusBarScreen(action.label);

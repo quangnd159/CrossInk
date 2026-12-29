@@ -66,9 +66,9 @@ struct CoarseEntry {
 // Diagnostic counters (declared before the spx helpers that touch them). Temporary instrumentation
 // for the Word Lookup slowness investigation; see DictIndex::logAndResetStats().
 uint32_t g_lookupExactCalls = 0;
-// Set when an entry (or a merge) was dropped purely because the heap could not hold it, so a
-// caller can tell "this word has no definition" apart from "we could not load it right now".
-bool g_heapLimited = false;
+// Set when the heap could not hold an entry (or a merge) or a dictionary file could not be read, so
+// a caller can tell "this word has no definition" apart from "we could not load it right now".
+bool g_lookupFailed = false;
 // Set when a search reached no verdict -- an .idx/.dat read failed, or every candidate definition
 // was skipped for want of heap -- rather than establishing that the headword is absent. The
 // difference matters only to the negative memo: recording such a lookup would state "this word
@@ -87,6 +87,9 @@ struct DictFileHandles {
   HalFile datFile;
   bool opened = false;
   bool triedOpen = false;  // true once an open has been attempted, success or failure
+  bool absent = false;     // the failed open was for a file that is not on the card
+  bool triedDat = false;   // likewise for datFile, which only definitions need
+  size_t recordCount = 0;  // of the index the cached tiers below were built from
 
   // Read-ahead cache for the index-record accesses in lookupInFile() (heap; see block comment
   // above). Sized to hold a whole SPX_STRIDE (48) window plus slack, so once the spx has narrowed
@@ -106,6 +109,7 @@ struct DictFileHandles {
   uint32_t spxFineCount = 0;
   uint32_t spxCStride = 0;
   size_t spxCoarseCount = 0;
+  bool coarseRebuilt = false;  // this tier was sampled again after a stale sidecar
   // Coarse tier: one sampled key per spxCStride fine entries, exact-sized (heap).
   std::unique_ptr<CoarseEntry[]> coarse;
 
@@ -120,23 +124,57 @@ struct DictFileHandles {
   uint32_t fineCacheLo = UINT32_MAX;  // fine index of fineCache[0]; UINT32_MAX = empty
   size_t fineCacheCount = 0;          // number of 32-byte keys currently cached
 
+  // PSRAM devices only (both null elsewhere). fineAll holds every checkpoint key, ~135KB for the
+  // Mandarin pack, so narrowing needs no SD read; it replaces the coarse tier and fineCache.
+  // recordBlocks keeps the most recently used index blocks, direct-mapped by block number.
+  HeapByteBuffer fineAll;
+  static constexpr size_t PSRAM_BLOCK_RECORDS = 96;  // two SPX_STRIDE windows, 3840 bytes
+  static constexpr size_t PSRAM_BLOCK_SLOTS = 128;   // 480KB
+  HeapByteBuffer recordBlocks;
+  uint32_t recordBlockIds[PSRAM_BLOCK_SLOTS];  // valid only while recordBlocks is set
+
   // Free every cache and close every file, returning ALL memory to the pool. Next lookup relearns
   // lazily. Called via DictIndex::releaseCaches() when a Word Lookup activity exits.
   // NOTE: on device, calling ANY HalFile method (including close()) on a never-opened handle is an
   // assert -> panic, and a dict that was never consulted this session (e.g. jmnedict on a page
   // with no kanji/katakana) has never-opened handles -- so every close MUST be isOpen()-guarded.
   void release() {
+    closeFiles();
+    triedOpen = false;
+    absent = false;
+    recordCount = 0;
+    freeInternalTiers();
+    fineAll.reset();
+    recordBlocks.reset();
+  }
+
+  // End a lookup but expect another soon: close the files and free internal RAM, yet remember that
+  // an optional dictionary is absent and keep the PSRAM tiers. openDictionary() drops those if the
+  // index turns out to have changed. A file that exists but failed to open is tried again.
+  void suspend() {
+    closeFiles();
+    triedOpen = absent;
+    freeInternalTiers();
+    if (fineAll) spxTried = spxOk = true;
+  }
+
+ private:
+  void closeFiles() {
     if (idxFile.isOpen()) idxFile.close();
     if (datFile.isOpen()) datFile.close();
     if (spxFile.isOpen()) spxFile.close();
     opened = false;
-    triedOpen = false;
+    triedDat = false;
+  }
+
+  void freeInternalTiers() {
     blockCache.reset();
     blockCacheTried = false;
     blockStart = SIZE_MAX;
     blockCount = 0;
     spxTried = false;
     spxOk = false;
+    coarseRebuilt = false;
     coarse.reset();
     fineCache.reset();
     fineCacheBytes = 0;
@@ -341,6 +379,7 @@ bool loadCoarseSidecar(const char* idxPath, CoarseEntry* coarse, uint32_t fineCo
   std::memcpy(&gotEntry, header + 20, 4);
   // Every field the tier's meaning depends on: a regenerated .spx changes fineCount, and a
   // different build of the firmware could change the entry layout.
+  // An updated dictionary can match all of these; spxNarrow() checks the keys it uses.
   if (gotFine != fineCount || gotCStride != cstride || gotCount != coarseCount || gotEntry != sizeof(CoarseEntry)) {
     return false;
   }
@@ -368,6 +407,22 @@ void saveCoarseSidecar(const char* idxPath, const CoarseEntry* coarse, uint32_t 
   f.write(reinterpret_cast<const uint8_t*>(coarse), bytes);
 }
 
+// Sample the coarse tier from the open .spx, one read per key, and cache it for next time.
+bool buildCoarse(DictFileHandles& h, const char* idxPath, CoarseEntry* coarse, uint32_t fineCount, uint32_t cstride,
+                 size_t coarseCount) {
+  for (size_t c = 0; c < coarseCount; c++) {
+    const uint32_t fineIdx = static_cast<uint32_t>(c) * cstride;  // < fineCount by construction
+    h.spxFile.seek(SPX_HEADER_SIZE + static_cast<size_t>(fineIdx) * SPX_KEY_SIZE);
+    if (h.spxFile.read(reinterpret_cast<uint8_t*>(coarse[c].key), SPX_KEY_SIZE) != static_cast<int>(SPX_KEY_SIZE)) {
+      return false;
+    }
+    coarse[c].fineIdx = fineIdx;
+  }
+  // Only a COMPLETE tier is cached: a partial build returned above.
+  saveCoarseSidecar(idxPath, coarse, fineCount, cstride, coarseCount);
+  return true;
+}
+
 // Load and validate the .spx sidecar for h, building the RAM coarse tier. Sets h.spxOk.
 // Safe to leave spxOk=false on any inconsistency -- lookupInFile() then does a full search.
 void loadSpx(DictFileHandles& h, const char* idxPath, size_t recordCount) {
@@ -390,13 +445,34 @@ void loadSpx(DictFileHandles& h, const char* idxPath, size_t recordCount) {
     return;
   }
 
+  if (psramHeapAvailable()) {
+    const size_t bytes = static_cast<size_t>(fineCount) * SPX_KEY_SIZE;
+    // A corrupt header must not turn into a huge allocation or a short table.
+    if (h.spxFile.size() >= SPX_HEADER_SIZE + bytes) {
+      HeapByteBuffer all = makePsramByteBufferNoThrow(bytes);
+      if (all && h.spxFile.read(all.get(), bytes) == static_cast<int>(bytes)) {
+        h.fineAll = std::move(all);
+        h.spxStride = stride;
+        h.spxFineCount = fineCount;
+        h.spxOk = true;
+        h.spxFile.close();
+        LOG_INF("DICT", "spx %s: %u checkpoints in PSRAM", spxPath, static_cast<unsigned>(fineCount));
+        return;
+      }
+      LOG_ERR("DICT", "spx %s: cannot hold %u B in PSRAM; using the coarse tier", spxPath,
+              static_cast<unsigned>(bytes));
+      h.spxFile.seek(SPX_HEADER_SIZE);
+    }
+  }
+
   const uint32_t cstride = (fineCount + MAX_COARSE - 1) / MAX_COARSE;
   // One coarse bracket spans cstride fine entries; that whole slice must fit the scratch buffer.
   if (static_cast<size_t>(cstride) * SPX_KEY_SIZE > FINE_SLICE_BYTES) return;
   const size_t coarseCount = (fineCount + cstride - 1) / cstride;
 
   auto coarse = makeUniqueNoThrow<CoarseEntry[]>(coarseCount);
-  const size_t fineBytes = static_cast<size_t>(cstride) * SPX_KEY_SIZE;
+  // One key more than a bracket holds: spxNarrow() also reads the first key of the next one.
+  const size_t fineBytes = (static_cast<size_t>(cstride) + 1) * SPX_KEY_SIZE;
   auto fineCache = makeUniqueNoThrow<uint8_t[]>(fineBytes);
   if (!coarse || !fineCache) {
     // Not enough contiguous heap right now -> stay on the full search. Not fatal.
@@ -404,18 +480,9 @@ void loadSpx(DictFileHandles& h, const char* idxPath, size_t recordCount) {
             static_cast<unsigned>(fineBytes));
     return;
   }
-  if (!loadCoarseSidecar(idxPath, coarse.get(), fineCount, cstride, coarseCount)) {
-    for (size_t c = 0; c < coarseCount; c++) {
-      const uint32_t fineIdx = static_cast<uint32_t>(c) * cstride;  // < fineCount by construction
-      h.spxFile.seek(SPX_HEADER_SIZE + static_cast<size_t>(fineIdx) * SPX_KEY_SIZE);
-      if (h.spxFile.read(reinterpret_cast<uint8_t*>(coarse[c].key), SPX_KEY_SIZE) != static_cast<int>(SPX_KEY_SIZE)) {
-        return;  // partial -> leave spxOk false
-      }
-      coarse[c].fineIdx = fineIdx;
-    }
-    // Only a COMPLETE tier is cached: a partial build returned above, so reaching here means
-    // every key was read.
-    saveCoarseSidecar(idxPath, coarse.get(), fineCount, cstride, coarseCount);
+  if (!loadCoarseSidecar(idxPath, coarse.get(), fineCount, cstride, coarseCount) &&
+      !buildCoarse(h, idxPath, coarse.get(), fineCount, cstride, coarseCount)) {
+    return;  // leave spxOk false
   }
 
   h.coarse = std::move(coarse);
@@ -435,32 +502,67 @@ void loadSpx(DictFileHandles& h, const char* idxPath, size_t recordCount) {
 // Narrow the search to the .idx record window [*lo,*hi) that must contain `key` (a 32-byte,
 // null-padded headword) if present. Zero-read coarse RAM search + one fine-window read.
 // Returns false (caller keeps [0,recordCount)) on any read error.
-bool spxNarrow(DictFileHandles& h, const char* key, size_t recordCount, size_t& lo, size_t& hi) {
+// With `beforeKey` the window instead starts at the last checkpoint strictly before `key`, so the
+// first record >= key lies in [*lo,*hi] even when a run of equal headwords crosses a checkpoint.
+bool spxNarrow(DictFileHandles& h, const char* idxPath, const char* key, size_t recordCount, size_t& lo, size_t& hi,
+               const bool beforeKey = false) {
+  // True when a checkpoint may start the window for `key`.
+  const auto startsWindow = [key, beforeKey](const void* checkpoint) {
+    const int cmp = std::memcmp(checkpoint, key, SPX_KEY_SIZE);
+    return beforeKey ? cmp < 0 : cmp <= 0;
+  };
+  if (h.fineAll) {
+    size_t flo = 0, fhi = h.spxFineCount;
+    while (flo < fhi) {
+      const size_t mid = flo + (fhi - flo) / 2;
+      if (startsWindow(h.fineAll.get() + mid * SPX_KEY_SIZE)) {
+        flo = mid + 1;
+      } else {
+        fhi = mid;
+      }
+    }
+    const size_t f = (flo > 0) ? flo - 1 : 0;
+    lo = f * h.spxStride;
+    hi = std::min(recordCount, (f + 1) * static_cast<size_t>(h.spxStride));
+    return true;
+  }
   // 1) Coarse RAM binary search: largest ci with coarse[ci].key <= key.
   size_t clo = 0, chi = h.spxCoarseCount;
   while (clo < chi) {
     const size_t mid = clo + (chi - clo) / 2;
-    if (std::memcmp(h.coarse[mid].key, key, SPX_KEY_SIZE) <= 0) {
+    if (startsWindow(h.coarse[mid].key)) {
       clo = mid + 1;
     } else {
       chi = mid;
     }
   }
   const size_t ci = (clo > 0) ? clo - 1 : 0;
-  const uint32_t fLo = h.coarse[ci].fineIdx;
-  const uint32_t fHi = (ci + 1 < h.spxCoarseCount) ? h.coarse[ci + 1].fineIdx : h.spxFineCount;
-  const size_t sliceCount = fHi - fLo;
-  if (sliceCount == 0 || sliceCount * SPX_KEY_SIZE > h.fineCacheBytes || !h.fineCache) return false;
+  const bool hasNext = ci + 1 < h.spxCoarseCount;
+  const uint32_t fLo = static_cast<uint32_t>(ci) * h.spxCStride;
+  const size_t sliceCount = hasNext ? h.spxCStride : h.spxFineCount - fLo;
+  if (!h.fineCache || (sliceCount + (hasNext ? 1 : 0)) * SPX_KEY_SIZE > h.fineCacheBytes) return false;
 
   // 2) Fetch the fine slice (from the one-slot cache when the coarse bracket is unchanged),
   //    then binary-search it in RAM: largest f with fine[fLo+f] <= key.
   if (h.fineCacheLo != fLo || h.fineCacheCount != sliceCount) {
     g_fineReads++;
     h.spxFile.seek(SPX_HEADER_SIZE + static_cast<size_t>(fLo) * SPX_KEY_SIZE);
-    const size_t bytes = sliceCount * SPX_KEY_SIZE;
-    if (h.spxFile.read(h.fineCache.get(), bytes) != static_cast<int>(bytes)) {
-      h.fineCacheLo = UINT32_MAX;  // invalidate on partial read
-      return false;
+    const size_t bytes = (sliceCount + (hasNext ? 1 : 0)) * SPX_KEY_SIZE;
+    h.fineCacheLo = UINT32_MAX;  // a partial read must not leave a usable window
+    if (h.spxFile.read(h.fineCache.get(), bytes) != static_cast<int>(bytes)) return false;
+    // The coarse keys may come from a sidecar written for an earlier dictionary with the same
+    // counts. Both ends of the bracket matching the .spx proves this is the right bracket.
+    if (std::memcmp(h.fineCache.get(), h.coarse[ci].key, SPX_KEY_SIZE) != 0 ||
+        (hasNext &&
+         std::memcmp(h.fineCache.get() + sliceCount * SPX_KEY_SIZE, h.coarse[ci + 1].key, SPX_KEY_SIZE) != 0)) {
+      LOG_INF("DICT", "Coarse index of %s is out of date; rebuilding", idxPath);
+      // Freshly read keys always match, so this recurses once at most.
+      if (h.coarseRebuilt || !buildCoarse(h, idxPath, h.coarse.get(), h.spxFineCount, h.spxCStride, h.spxCoarseCount)) {
+        h.spxOk = false;
+        return false;
+      }
+      h.coarseRebuilt = true;
+      return spxNarrow(h, idxPath, key, recordCount, lo, hi, beforeKey);
     }
     h.fineCacheLo = fLo;
     h.fineCacheCount = sliceCount;
@@ -470,7 +572,7 @@ bool spxNarrow(DictFileHandles& h, const char* key, size_t recordCount, size_t& 
   size_t flo = 0, fhi = sliceCount;
   while (flo < fhi) {
     const size_t mid = flo + (fhi - flo) / 2;
-    if (std::memcmp(h.fineCache.get() + mid * SPX_KEY_SIZE, key, SPX_KEY_SIZE) <= 0) {
+    if (startsWindow(h.fineCache.get() + mid * SPX_KEY_SIZE)) {
       flo = mid + 1;
     } else {
       fhi = mid;
@@ -485,10 +587,34 @@ bool spxNarrow(DictFileHandles& h, const char* key, size_t recordCount, size_t& 
 // Reads index record `idx` (of `recordCount` total), transparently using/filling h's block cache.
 // Semantically identical to a direct seek+read of that one record -- callers don't need to know
 // whether this was served from cache or SD.
-bool readIndexRecord(DictFileHandles& h, size_t idx, size_t recordCount, DictIndexRecord& out) {
+// A caller that knows which records it will touch next passes the first of them as `windowStart`, so
+// a single block fetch covers the window; otherwise the block is centred on `idx`.
+bool readIndexRecord(DictFileHandles& h, size_t idx, size_t recordCount, DictIndexRecord& out,
+                     const size_t windowStart = SIZE_MAX) {
   if (h.blockCache && h.blockStart != SIZE_MAX && idx >= h.blockStart && idx < h.blockStart + h.blockCount) {
     out = h.blockCache[idx - h.blockStart];
     g_recordCacheHits++;
+    return true;
+  }
+  if (h.recordBlocks) {
+    constexpr size_t kRecords = DictFileHandles::PSRAM_BLOCK_RECORDS;
+    const size_t block = idx / kRecords;
+    const size_t slot = block % DictFileHandles::PSRAM_BLOCK_SLOTS;
+    uint8_t* slotBytes = h.recordBlocks.get() + slot * kRecords * sizeof(DictIndexRecord);
+    if (h.recordBlockIds[slot] != block) {
+      g_recordCacheMisses++;
+      const size_t start = block * kRecords;
+      const size_t bytes = std::min(kRecords, recordCount - start) * sizeof(DictIndexRecord);
+      h.recordBlockIds[slot] = UINT32_MAX;  // a failed read must not leave a stale block behind
+      if (!h.idxFile.seek(start * sizeof(DictIndexRecord)) ||
+          h.idxFile.read(slotBytes, bytes) != static_cast<int>(bytes)) {
+        return false;
+      }
+      h.recordBlockIds[slot] = static_cast<uint32_t>(block);
+    } else {
+      g_recordCacheHits++;
+    }
+    std::memcpy(&out, slotBytes + (idx - block * kRecords) * sizeof(DictIndexRecord), sizeof(out));
     return true;
   }
   g_recordCacheMisses++;
@@ -505,7 +631,8 @@ bool readIndexRecord(DictFileHandles& h, size_t idx, size_t recordCount, DictInd
   }
 
   const size_t half = DictFileHandles::BLOCK_RECORDS / 2;
-  const size_t start = (idx > half) ? (idx - half) : 0;
+  const bool windowed = windowStart <= idx && idx - windowStart < DictFileHandles::BLOCK_RECORDS;
+  const size_t start = windowed ? windowStart : (idx > half) ? (idx - half) : 0;
   const size_t count = std::min(DictFileHandles::BLOCK_RECORDS, recordCount - start);
 
   h.idxFile.seek(start * sizeof(DictIndexRecord));
@@ -518,6 +645,48 @@ bool readIndexRecord(DictFileHandles& h, size_t idx, size_t recordCount, DictInd
   h.blockStart = start;
   h.blockCount = count;
   out = h.blockCache[idx - start];
+  return true;
+}
+
+// Open `h`'s files on first use and build its RAM index tier. False when the dictionary is absent
+// or empty.
+bool openDictionary(DictFileHandles& h, const char* idxPath, size_t& recordCount) {
+  if (!h.opened) {
+    // Optional dictionaries (grammar, jmnedict) may genuinely not be on the SD card -- without
+    // this latch, every lookup attempt would retry the open (and its filesystem overhead) only to
+    // fail again, once per candidate/window/character for the whole page.
+    if (!h.triedOpen) {
+      h.triedOpen = true;
+      h.opened = Storage.openFileForRead("DICT", idxPath, h.idxFile);
+      h.absent = !h.opened && !Storage.exists(idxPath);
+      if (!h.opened && !h.absent) LOG_ERR("DICT", "Cannot open %s", idxPath);
+    }
+    if (!h.opened) {
+      if (!h.absent) g_lookupIncomplete = g_lookupFailed = true;
+      return false;
+    }
+    const size_t records = h.idxFile.size() / sizeof(DictIndexRecord);
+    if (h.recordCount != records) {
+      // First open, or a different index than the kept tiers describe.
+      h.fineAll.reset();
+      h.recordBlocks.reset();
+      h.spxTried = h.spxOk = false;
+      h.recordCount = records;
+    }
+    if (!h.recordBlocks && psramHeapAvailable()) {
+      h.recordBlocks = makePsramByteBufferNoThrow(DictFileHandles::PSRAM_BLOCK_SLOTS *
+                                                  DictFileHandles::PSRAM_BLOCK_RECORDS * sizeof(DictIndexRecord));
+      std::fill_n(h.recordBlockIds, DictFileHandles::PSRAM_BLOCK_SLOTS, UINT32_MAX);
+    }
+  }
+  recordCount = h.recordCount;
+  if (recordCount == 0) return false;
+
+  // Build the RAM coarse tier from the .spx sidecar on first use for this dict.
+  if (!h.spxTried) {
+    h.spxTried = true;
+    loadSpx(h, idxPath, recordCount);
+  }
   return true;
 }
 }  // namespace
@@ -589,31 +758,17 @@ const char* DictIndex::slotTitle(const uint8_t dict) {
 bool DictIndex::lookupInFile(const char* headword, const char* idxPath, const char* datPath, DictEntry& out,
                              bool needDefinition, uint8_t posMask) {
   DictFileHandles& h = handlesFor(idxPath);
-  if (!h.opened) {
-    // Optional dictionaries (grammar, jmnedict) may genuinely not be on the SD card -- without
-    // this latch, every lookup attempt would retry the open (and its filesystem overhead) only to
-    // fail again, once per candidate/window/character for the whole page.
-    if (h.triedOpen) return false;
-    h.triedOpen = true;
-    if (!Storage.openFileForRead("DICT", idxPath, h.idxFile) || !Storage.openFileForRead("DICT", datPath, h.datFile)) {
-      return false;
-    }
-    h.opened = true;
+  size_t recordCount = 0;
+  if (!openDictionary(h, idxPath, recordCount)) return false;
+  if (needDefinition && !h.triedDat) {
+    // Deferred to the first definition: segmenting a page never reads one.
+    h.triedDat = true;
+    if (!Storage.openFileForRead("DICT", datPath, h.datFile)) LOG_ERR("DICT", "Cannot open %s", datPath);
   }
-  HalFile& idxFile = h.idxFile;
   HalFile& datFile = h.datFile;
-
-  const size_t fileSize = idxFile.size();
-  if (fileSize < sizeof(DictIndexRecord)) {
+  if (needDefinition && !datFile.isOpen()) {
+    g_lookupIncomplete = g_lookupFailed = true;
     return false;
-  }
-
-  const size_t recordCount = fileSize / sizeof(DictIndexRecord);
-
-  // Build the RAM coarse tier from the .spx sidecar on first use for this dict.
-  if (!h.spxTried) {
-    h.spxTried = true;
-    loadSpx(h, idxPath, recordCount);
   }
 
   char key[DictIndexRecord::HEADWORD_SIZE];
@@ -637,7 +792,7 @@ bool DictIndex::lookupInFile(const char* headword, const char* idxPath, const ch
   // answers for the same headword.
   if (h.spxOk) {
     size_t wlo, whi;
-    if (spxNarrow(h, key, recordCount, wlo, whi)) {
+    if (spxNarrow(h, idxPath, key, recordCount, wlo, whi)) {
       lo = wlo;
       hi = whi;
     }
@@ -647,7 +802,7 @@ bool DictIndex::lookupInFile(const char* headword, const char* idxPath, const ch
   while (lo < hi) {
     const size_t mid = lo + (hi - lo) / 2;
     if (!readIndexRecord(h, mid, recordCount, rec)) {
-      g_lookupIncomplete = true;
+      g_lookupIncomplete = g_lookupFailed = true;
       break;
     }
 
@@ -791,7 +946,7 @@ bool DictIndex::lookupInFile(const char* headword, const char* idxPath, const ch
         // rejects a corrupt/misread record length before it becomes a huge allocation request.
         constexpr uint32_t MAX_DEF_BYTES = 16 * 1024;
         if (sibs[s].length > MAX_DEF_BYTES || !dictFitsWithReserve(sibs[s].length)) {
-          g_heapLimited = true;
+          g_lookupFailed = true;
           g_lookupIncomplete = true;
           LOG_ERR("DICT", "Skipping entry (%u bytes, maxAlloc=%u)", static_cast<unsigned>(sibs[s].length),
                   ESP.getMaxAllocHeap());
@@ -823,7 +978,7 @@ bool DictIndex::lookupInFile(const char* headword, const char* idxPath, const ch
         size_t mergedLen = 0;
         for (const auto& en : entries) mergedLen += en.def.size() + 8;
         if (!dictFitsWithReserve(mergedLen)) {
-          g_heapLimited = true;
+          g_lookupFailed = true;
           LOG_DBG("DICT", "Skipping entry merge, heap too low (maxAlloc=%u)", ESP.getMaxAllocHeap());
           out.definition = std::move(entries[0].def);
         } else {
@@ -866,6 +1021,10 @@ namespace {
 // pressure the memo simply stays off.
 constexpr size_t kMissMemoSlots = 1024;
 std::unique_ptr<uint64_t[]> g_missMemo;
+
+// posMask value (no real mask uses it) marking a prefix that no headword of a dictionary starts
+// with, as opposed to a headword that is merely absent.
+constexpr uint8_t DEAD_PREFIX = 0xFF;
 
 uint64_t missTagFor(const char* headword, const uint8_t dictMask, const uint8_t posMask) {
   uint64_t h = 1469598103934665603ull;
@@ -920,10 +1079,92 @@ bool DictIndex::lookupExact(const char* headword, DictEntry& out, uint8_t dictMa
   return false;
 }
 
-bool DictIndex::consumeHeapLimited() {
-  const bool limited = g_heapLimited;
-  g_heapLimited = false;
+uint8_t DictIndex::matchPrefixesInFile(const char* idxPath, const char* text, const uint8_t* ends, const int count,
+                                       const uint8_t skip, uint8_t* priority, const uint8_t dictBit) {
+  DictFileHandles& h = handlesFor(idxPath);
+  size_t recordCount = 0;
+  if (!openDictionary(h, idxPath, recordCount)) return 0;
+
+  uint8_t found = 0;
+  char key[DictIndexRecord::HEADWORD_SIZE];
+  size_t lo = 0;  // first record >= the previous (shorter) key; every longer key sorts at or after it
+  for (int i = 0; i < count; i++) {
+    const size_t len = ends[i];
+    if (len >= sizeof(key)) break;
+    if (skip & (1u << i)) continue;  // already answered: not worth an SD read
+    std::memset(key, 0, sizeof(key));
+    std::memcpy(key, text, len);
+    const uint64_t deadTag = missTagFor(key, dictBit, DEAD_PREFIX);
+    if (g_missMemo && g_missMemo[deadTag % kMissMemoSlots] == deadTag) {
+      g_missMemoHits++;
+      break;
+    }
+
+    // Lower bound: the first record >= key.
+    size_t hi = recordCount;
+    size_t windowStart = SIZE_MAX;
+    if (h.spxOk) {
+      size_t wlo, whi;
+      if (spxNarrow(h, idxPath, key, recordCount, wlo, whi, /*beforeKey=*/true)) {
+        windowStart = wlo;
+        lo = std::max(lo, wlo);
+        hi = std::max(lo, whi);
+      }
+    }
+    DictIndexRecord rec;
+    while (lo < hi) {
+      const size_t mid = lo + (hi - lo) / 2;
+      if (!readIndexRecord(h, mid, recordCount, rec, windowStart)) return found;
+      if (std::memcmp(rec.headword, key, sizeof(key)) < 0) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    if (lo >= recordCount) {
+      rememberMiss(deadTag);
+      break;
+    }
+    if (!readIndexRecord(h, lo, recordCount, rec, windowStart)) return found;
+    // Headwords sharing a prefix are adjacent, so when the first candidate does not even start
+    // with this window, no longer window can match either.
+    if (std::memcmp(rec.headword, key, len) != 0) {
+      rememberMiss(deadTag);
+      break;
+    }
+
+    // Highest priority of the run of equal headwords, as lookupInFile() reports it.
+    constexpr size_t kMaxRunScan = 512;
+    const size_t scanEnd = std::min(recordCount, lo + kMaxRunScan);
+    for (size_t idx = lo; idx < scanEnd; idx++) {
+      if (idx != lo && !readIndexRecord(h, idx, recordCount, rec)) return found;
+      if (std::memcmp(rec.headword, key, sizeof(key)) != 0) break;
+      if (!(found & (1u << i)) || rec.priority > priority[i]) priority[i] = rec.priority;
+      found |= static_cast<uint8_t>(1u << i);
+    }
+  }
+  return found;
+}
+
+uint8_t DictIndex::matchPrefixes(const char* text, const uint8_t* ends, const int count, uint8_t* priority) {
+  // Same precedence as lookupExact(): the first dictionary holding a headword answers for it.
+  uint8_t found = matchPrefixesInFile(vocabIdxPath(), text, ends, count, 0, priority, DICT_JMDICT);
+  found |= matchPrefixesInFile(grammarIdxPath(), text, ends, count, found, priority, DICT_GRAMMAR);
+  found |= matchPrefixesInFile(namesIdxPath(), text, ends, count, found, priority, DICT_NAMES);
+  return found;
+}
+
+bool DictIndex::consumeLookupFailed() {
+  const bool limited = g_lookupFailed;
+  g_lookupFailed = false;
   return limited;
+}
+
+void DictIndex::suspend() {
+  g_missMemo.reset();
+  g_vocabHandles.suspend();
+  g_grammarHandles.suspend();
+  g_namesHandles.suspend();
 }
 
 void DictIndex::releaseCaches() {

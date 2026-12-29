@@ -249,8 +249,8 @@ def cmd_sdcard(args):
     with zipfile.ZipFile(zpath, "w") as zf:
         for p in cpfonts:
             add_file(zf, p, f"fonts/{fonts.name}/{p.name}")
-        add_file(zf, yaml, ".crosspoint/languages/chinese-simplified.yaml")
-        add_file(zf, ui_font, f".crosspoint/languages/fonts/Noto Sans SC/{ui_font.name}")
+        add_file(zf, yaml, ".crossink/languages/chinese-simplified.yaml")
+        add_file(zf, ui_font, f".crossink/languages/fonts/Noto Sans SC/{ui_font.name}")
         add_file(zf, NOTO_OFL, "licenses/Noto-Sans-CJK-OFL.txt")
         add_text(zf, "README.txt", f"""CrossInk {args.version}: Chinese fonts and menus
 
@@ -263,22 +263,26 @@ into the matching place on the card. Create any folder the card does not have.
   This zip                                         Copy into, on the card
   fonts/{fonts.name:<42} fonts/
       Chinese reading font
-  .crosspoint/languages/chinese-simplified.yaml    .crosspoint/languages/
+  .crossink/languages/chinese-simplified.yaml      .crossink/languages/
       Chinese menus
-  .crosspoint/languages/fonts/Noto Sans SC         .crosspoint/languages/fonts/
+  .crossink/languages/fonts/Noto Sans SC           .crossink/languages/fonts/
       UI Font for rare characters (X4 Classic, X4 Pro, Sticky)
 
-Do not drag the whole .crosspoint or fonts folder onto the card. On a Mac,
+Do not drag the whole .crossink or fonts folder onto the card. On a Mac,
 Finder then offers to Replace the card's folder, and Replace deletes your
-settings, reading progress and fonts.
+other languages, hyphenation packs and fonts.
 
-.crosspoint is hidden because its name starts with a dot. To see it:
+Before CrossInk 2.x these files went into .crosspoint/languages. The reader no
+longer looks there. Leave the .crosspoint folder itself alone: it holds your
+settings and reading progress.
+
+.crossink is hidden because its name starts with a dot. To see it:
   Mac: press Cmd+Shift+. in Finder
   Windows: View > Show > Hidden items in File Explorer
 
 Then on the reader:
   1. Settings > System > Device > Language > 简体中文
-  2. Settings > System > Device > UI Font > Noto Sans SC   (not on X3/X4)
+  2. Settings > System > Device > UI Fallback Font > Noto Sans SC   (not on X3/X4)
   3. Settings > Reader > Font Options > Font Family > {fonts.name}
 
 After replacing chinese-simplified.yaml, select 简体中文 again to apply it.

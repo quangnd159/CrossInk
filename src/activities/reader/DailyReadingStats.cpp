@@ -7,6 +7,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
+
+#include "util/StatsStorage.h"
 
 namespace DailyReadingStats {
 namespace {
@@ -16,6 +19,15 @@ struct Cache {
   uint32_t dirty = 0;
 };
 Cache cache[2];
+std::string localDirectory;
+StatsCounterId directoryId;
+bool directoryReady = false;
+bool prepareDirectory() {
+  if (localDirectory.empty()) localDirectory = StatsStorage::localPath(DIRECTORY, true);
+  if (!localDirectory.empty() && !directoryReady)
+    directoryReady = StatsStorage::directoryCounterId(localDirectory, directoryId);
+  return directoryReady;
+}
 uint32_t migratedMonths[2] = {UINT32_MAX, UINT32_MAX};
 constexpr size_t MONTH_BYTES = 12 + 31 * 8 + 4;
 // One bounded 256-byte month on the stack avoids heap churn at each checkpoint.
@@ -36,12 +48,12 @@ uint32_t hashBytes(uint32_t hash, const uint8_t* bytes, size_t size) {
   return hash;
 }
 void legacyPath(char* path, uint32_t day, const char* suffix) {
-  snprintf(path, 64, "%s/%05lu.bin%s", DIRECTORY, static_cast<unsigned long>(day), suffix);
+  snprintf(path, 64, "%s/%05lu.bin%s", localDirectory.c_str(), static_cast<unsigned long>(day), suffix);
 }
 void monthPath(char* path, uint32_t first, int slot) {
   ReadingStatsDate date;
   readingStatsDateFromDayIndex(first, date);
-  snprintf(path, 64, "%s/%04u-%02u.%c.bin", DIRECTORY, date.year, date.month, slot ? 'b' : 'a');
+  snprintf(path, 64, "%s/%04u-%02u.%c.bin", localDirectory.c_str(), date.year, date.month, slot ? 'b' : 'a');
 }
 bool monthFor(uint32_t day, uint32_t& first, uint8_t& count) {
   ReadingStatsDate date;
@@ -142,7 +154,7 @@ bool loadMonth(uint32_t first, uint8_t count, Month& month, bool convertingLegac
   return true;
 }
 bool saveMonth(uint32_t first, uint8_t count, Month& month) {
-  if (!Storage.exists(DIRECTORY) && !Storage.mkdir(DIRECTORY)) {
+  if (!Storage.exists(localDirectory.c_str()) && !Storage.mkdir(localDirectory.c_str())) {
     LOG_ERR("DailyStats", "Cannot create daily stats directory");
     return false;
   }
@@ -228,11 +240,12 @@ bool digits(const char* name, size_t n, uint32_t& value) {
 bool fileMonth(const char* name, uint32_t& first) {
   const size_t length = strlen(name);
   uint32_t day;
-  uint8_t count;
   if (((length == 9 && strcmp(name + 5, ".bin") == 0) ||
        (length == 13 && (strcmp(name + 5, ".bin.bak") == 0 || strcmp(name + 5, ".bin.tmp") == 0))) &&
-      digits(name, 5, day))
+      digits(name, 5, day)) {
+    uint8_t count;
     return monthFor(day, first, count);
+  }
   uint32_t year, month;
   if (length != 13 || name[4] != '-' || name[7] != '.' || (name[8] != 'a' && name[8] != 'b') ||
       strcmp(name + 9, ".bin") != 0 || !digits(name, 4, year) || !digits(name + 5, 2, month))
@@ -246,8 +259,8 @@ bool fileMonth(const char* name, uint32_t& first) {
 // keeps memory bounded and avoids invalidating a directory cursor during conversion.
 bool nextMonth(uint32_t after, uint32_t& first) {
   first = UINT32_MAX;
-  if (!Storage.exists(DIRECTORY)) return true;
-  FsFile dir = Storage.open(DIRECTORY);
+  if (!Storage.exists(localDirectory.c_str())) return true;
+  FsFile dir = Storage.open(localDirectory.c_str());
   if (!dir || !dir.isDirectory()) {
     dir.close();
     LOG_ERR("DailyStats", "Cannot open daily stats directory");
@@ -324,8 +337,9 @@ bool pruneMonth(uint32_t first, uint8_t count) {
   Month month;
   if (!loadMonth(first, count, month)) return false;
   if (month.slot < 0) return true;
-  for (const auto& counter : month.days)
-    if (counter.seconds != counter.uploaded) return true;
+  if (std::any_of(std::begin(month.days), std::end(month.days),
+                  [](const Counter& counter) { return counter.seconds != counter.uploaded; }))
+    return true;
   // A corrupt sibling could hide a newer unsynced checkpoint. Unlike normal
   // recovery reads, deletion requires every existing slot to be valid and covered.
   for (int slot = 0; slot < 2; ++slot) {
@@ -339,6 +353,8 @@ bool pruneMonth(uint32_t first, uint8_t count) {
   }
   // Keep the newest fully acknowledged copy until last. A failed delete or reboot
   // leaves enough information to retry, without reviving an older unacknowledged copy.
+  // Deletion order preserves the newest copy if an earlier remove fails.
+  // cppcheck-suppress useStlAlgorithm
   for (int slot : {1 - month.slot, month.slot}) {
     char path[64];
     monthPath(path, first, slot);
@@ -347,10 +363,10 @@ bool pruneMonth(uint32_t first, uint8_t count) {
       return false;
     }
   }
-  for (auto& c : cache)
-    if (c.day >= first && c.day - first < count) c = {};
-  for (auto& migrated : migratedMonths)
-    if (migrated == first) migrated = UINT32_MAX;
+  std::replace_if(
+      std::begin(cache), std::end(cache),
+      [first, count](const Cache& c) { return c.day >= first && c.day - first < count; }, Cache{});
+  std::replace(std::begin(migratedMonths), std::end(migratedMonths), first, UINT32_MAX);
   return true;
 }
 bool save(Cache& c) {
@@ -363,6 +379,9 @@ bool save(Cache& c) {
 
 #ifdef DAILY_READING_STATS_TEST
 void resetForTest() {
+  localDirectory.clear();
+  directoryId = {};
+  directoryReady = false;
   for (auto& c : cache) c = {};
   migratedMonths[0] = migratedMonths[1] = UINT32_MAX;
 }
@@ -370,6 +389,7 @@ void resetForTest() {
 
 bool read(uint32_t day, Counter& counter) {
   counter = {};
+  if (!prepareDirectory()) return false;
   uint32_t first;
   uint8_t count;
   if (!monthFor(day, first, count) || !migrateMonth(first, count)) return false;
@@ -380,6 +400,7 @@ bool read(uint32_t day, Counter& counter) {
 }
 
 bool write(uint32_t day, const Counter& counter) {
+  if (!prepareDirectory()) return false;
   uint32_t first;
   uint8_t count;
   if (!monthFor(day, first, count) || !migrateMonth(first, count)) return false;
@@ -408,7 +429,7 @@ bool write(uint32_t day, const Counter& counter) {
 }
 
 bool uploadPending(bool (*upload)(void*, uint32_t, uint32_t), void* context) {
-  if (!flush()) return false;
+  if (!prepareDirectory() || !flush()) return false;
   uint32_t after = UINT32_MAX;
   for (;;) {
     uint32_t first;
@@ -444,7 +465,7 @@ bool pruneSyncedMonths(const ReadingStatsDate& today) {
   }
   const uint32_t keepFrom = readingStatsDayIndex(previous);
   // Accepted but uncheckpointed time must participate in the retention decision.
-  if (!flush()) return false;
+  if (!prepareDirectory() || !flush()) return false;
   bool ok = true;
   uint32_t after = UINT32_MAX;
   for (;;) {
@@ -459,10 +480,9 @@ bool pruneSyncedMonths(const ReadingStatsDate& today) {
   }
 }
 
-bool record(uint32_t day, uint32_t seconds) {
-  Cache* chosen = nullptr;
-  for (auto& c : cache)
-    if (c.day == day) chosen = &c;
+bool record(uint32_t day, uint32_t seconds, bool allowCheckpoint) {
+  const auto found = std::find_if(std::rbegin(cache), std::rend(cache), [day](const Cache& c) { return c.day == day; });
+  Cache* chosen = found == std::rend(cache) ? nullptr : &*found;
   if (!chosen) {
     chosen = cache[0].day == UINT32_MAX ? &cache[0] : &cache[1];
     if (!save(*chosen)) return false;
@@ -473,27 +493,41 @@ bool record(uint32_t day, uint32_t seconds) {
   chosen->counter.seconds =
       UINT32_MAX - chosen->counter.seconds < seconds ? UINT32_MAX : chosen->counter.seconds + seconds;
   chosen->dirty += seconds;
-  if (chosen->dirty >= 60 && !save(*chosen)) {
+  if (allowCheckpoint && chosen->dirty >= READING_STATS_CHECKPOINT_SECONDS && !save(*chosen)) {
     LOG_ERR("DailyStats", "Checkpoint deferred; accepted seconds retained in RAM");
   }
   // Success means the seconds were accepted; flush() separately reports durability.
   return true;
 }
 
+bool checkpointIfDue() {
+  bool ok = true;
+  for (auto& c : cache)
+    if (c.dirty >= READING_STATS_CHECKPOINT_SECONDS && !save(c)) ok = false;
+  return ok;
+}
+
 bool flush() {
   bool ok = true;
+  // Attempt every checkpoint even when one write fails.
+  // cppcheck-suppress useStlAlgorithm
   for (auto& c : cache)
     if (!save(c)) ok = false;
   return ok;
 }
 
+bool counterId(StatsCounterId& id) {
+  if (!prepareDirectory()) return false;
+  id = directoryId;
+  return true;
+}
+
 bool secondsFor(uint32_t day, uint32_t& seconds) {
   seconds = 0;
-  for (const auto& c : cache) {
-    if (c.day == day) {
-      seconds = c.counter.seconds;
-      return true;
-    }
+  const auto found = std::find_if(std::begin(cache), std::end(cache), [day](const Cache& c) { return c.day == day; });
+  if (found != std::end(cache)) {
+    seconds = found->counter.seconds;
+    return true;
   }
   Counter counter;
   if (!read(day, counter)) return false;
@@ -523,31 +557,28 @@ Summary summarize(uint32_t today) {
   return summary;
 }
 
-bool Session::accept(const ReadingStatsDateTime& end, uint8_t utcOffset, uint32_t seconds, uint32_t sessionSeconds) {
+bool Session::accept(const ReadingStatsDateTime& end, uint8_t utcOffset, uint32_t seconds, uint32_t sessionSeconds,
+                     bool allowCheckpoint) {
   bool ok = true;
   if (sessionSeconds >= 10) {
     uint8_t retained = 0;
     for (uint8_t i = 0; i < pendingCount; ++i) {
-      if (!record(pending[i].day, pending[i].seconds)) {
+      if (!record(pending[i].day, pending[i].seconds, allowCheckpoint)) {
         pending[retained++] = pending[i];
         ok = false;
       }
     }
     pendingCount = retained;
   }
-  if (!seconds || !startTime.isValid() || !end.isValid() || offset != utcOffset || utcOffset > 104) return ok;
-  const uint64_t start = uint64_t(readingStatsDayIndex(startTime.date)) * 86400 + startTime.hour * 3600u +
-                         startTime.minute * 60u + startTime.second;
-  const uint64_t finish =
-      uint64_t(readingStatsDayIndex(end.date)) * 86400 + end.hour * 3600u + end.minute * 60u + end.second;
-  // Clock corrections and unavailable clocks must not manufacture dated time.
-  if (finish < start || finish - start + 2 < seconds || finish - start > uint64_t(seconds) + 2) return ok;
-  uint64_t cursor = start;
+  if (!isValidReadingStatsInterval(startTime, end, offset, utcOffset, seconds)) return ok;
+  const uint64_t localStart = uint64_t(readingStatsDayIndex(startTime.date)) * 86400 + startTime.hour * 3600u +
+                              startTime.minute * 60u + startTime.second;
+  uint64_t cursor = localStart;
   uint32_t remaining = seconds;
   while (remaining) {
     const uint32_t segment = std::min(remaining, 86400u - uint32_t(cursor % 86400));
     const uint32_t day = cursor / 86400;
-    const bool deferred = sessionSeconds < 10 || !record(day, segment);
+    const bool deferred = sessionSeconds < 10 || !record(day, segment, allowCheckpoint);
     if (deferred) {
       if (sessionSeconds >= 10) ok = false;
       uint8_t slot = 0;

@@ -78,7 +78,8 @@ void EndOfBookOptions::onRowEvent(const fui::ActionEvent& event, void* user) {
   self->app.clearTapFlash();
 }
 
-EndOfBookOptions::Action EndOfBookOptions::handleMenuInput(const MappedInputManager& input, std::string* openPath) {
+EndOfBookOptions::Action EndOfBookOptions::handleMenuInput(const MappedInputManager& input, const bool confirmReleased,
+                                                           std::string* openPath) {
   // Touch goes through the FreeInkApp: render() registered the row hit rects;
   // route the snapshot and consume the dispatched row from the returned event.
   if (uiReady.load(std::memory_order_acquire)) {
@@ -102,7 +103,7 @@ EndOfBookOptions::Action EndOfBookOptions::handleMenuInput(const MappedInputMana
   }
 
   const int selectedIndex = selector.load(std::memory_order_relaxed);
-  if (input.wasReleased(MappedInputManager::Button::Confirm)) {
+  if (confirmReleased) {
     if (selectedIndex < static_cast<int>(names.size())) {
       if (openPath) {
         *openPath = fullPath(selectedIndex);
@@ -118,15 +119,14 @@ EndOfBookOptions::Action EndOfBookOptions::handleMenuInput(const MappedInputMana
     return Action::LastPage;
   }
 
-  // Side-button navigation follows each button's configured short action.
+  // Suggestions are a menu: use spatial directions rather than reader page-turn actions.
   const int itemCount = static_cast<int>(names.size()) + 1;  // + "Home" entry
-  if (input.wasReleased(MappedInputManager::Button::PageBack) || input.wasReleased(MappedInputManager::Button::Left)) {
+  if (input.wasReleased(MappedInputManager::Button::Up) || input.wasReleased(MappedInputManager::Button::Left)) {
     selector.store(ButtonNavigator::previousIndex(selectedIndex, itemCount),
                    std::memory_order_relaxed);  // wraps to the bottom
     return Action::Redraw;
   }
-  if (input.wasReleased(MappedInputManager::Button::PageForward) ||
-      input.wasReleased(MappedInputManager::Button::Right)) {
+  if (input.wasReleased(MappedInputManager::Button::Down) || input.wasReleased(MappedInputManager::Button::Right)) {
     selector.store(ButtonNavigator::nextIndex(selectedIndex, itemCount),
                    std::memory_order_relaxed);  // wraps to the top
     return Action::Redraw;

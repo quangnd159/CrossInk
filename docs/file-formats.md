@@ -1,9 +1,70 @@
 # File Formats
 
-These formats describe the SD-card cache files under `/.crosspoint/epub_<hash>/`.
+EPUB cache paths are relative to `/.crosspoint/epub_<hash>/`, which also holds reading progress and per-book settings.
 All POD fields are written in the ESP32 little-endian representation used by
 `Serialization.h`; strings are length-prefixed UTF-8 unless a format notes a
 fixed-size char buffer.
+
+## Server reading streak
+
+`/.crosspoint/server_streak_<source>.bin` caches the combined CrossPoint Sync
+calendar. `<source>` is the MD5 of the server base URL, a newline, and sync
+username; no password is stored. The version 1 payload is 99 bytes: version
+(`uint8_t`), anchor day since 2000-01-01 (`uint32_t`), 92 history bytes (bit N is
+anchor minus N days, LSB first), and longest streak (`uint16_t`). The shared
+`SyncFiles` writer appends CRC32 for a total of 103 bytes, publishes through
+`.tmp`, and retains `.bak` for interruption/corruption recovery.
+
+This is a replaceable server snapshot. Streak displays combine it with local
+history when Reading Stats sync is enabled for the matching account. It is never
+merged into `global_stats.bin`, uploaded as device history, or exported through
+Nearby. Existing stats/cache versions stay unchanged; no cache reset is needed.
+
+## Bookmark file safety
+
+Bookmark files under `/.crosspoint/bookmarks/` retain their existing binary
+versions (2–5). No format bump or cache reset is required.
+
+Writes go to `<file>.tmp`, are checked, synced and closed, then replace the
+primary through the shared atomic-file publisher. `<file>.bak` retains the
+previous primary until publication completes; reads recover it after an
+interrupted publication. Header scans ignore temporary files and can recover
+backup-only stores.
+
+Home header scans reject title, author or book-path fields over 1024 bytes.
+Direct loads stream unused metadata and compare the stored path in 64-byte
+chunks. Record counts and remaining file bytes are checked before a fallible
+record allocation. A failed complete load or legacy merge disables editing and
+saving for that session, preserving both source files until a successful
+reload. This also fails closed on corrupt canonical files rather than replacing
+them with a potentially incomplete legacy subset.
+
+### Bookmark sync ledger
+
+For EPUBs with bookmark sync, `/.crosspoint/bookmark-sync/<path-crc32>`
+is a separate atomic sync file. The checksum-protected version 2 record
+contains the server/account and remote document fingerprints, a revision cursor,
+a separate tombstone-scan cursor used at capacity, and up to 128
+ID-to-local-position mappings. Each mapping keeps the opaque server ID and its
+settled or pending exchange state. Upload and deletion intents are journaled
+before the request; deletions also record the last observed server revision.
+The receive cursor advances only after local changes are durable. A server
+restart that rewinds revisions is not inferred from an empty response. Neither old-account IDs nor old-document deletions are sent to a
+new scope. A different account is rejected rather than exporting the previous
+account's imported bookmarks.
+
+A bookmark move guards the destination with a durable
+`<path-crc32>.moving` file before writing bookmarks there, and guards the
+source before moving its ledger. These markers block network exchange but
+not local reading. The destination guard is cleared only once the ledger
+arrives or the copy is rolled back. The source guard remains until the old
+snapshots and backups are removed. A failed move leaves any ambiguous path
+guarded rather than treating previously synced bookmarks as fresh local data.
+
+Intentional removal of the last bookmark retains a valid zero-record bookmark
+file while a ledger exists. A missing or unreadable bookmark file is not treated
+as a request to delete server bookmarks. Local deletion of the whole EPUB
+clears its local ledger without sending remote bookmark tombstones.
 
 ## Settings: menu navigation
 
@@ -35,6 +96,15 @@ reflows EPUB/TXT around the saved text position. XTC preserves its fixed-layout
 page and clears the displayed status strip. These fields round-trip through
 settings export/import and the web status-bar editor.
 
+`readerStatusBars.top.centered` and `readerStatusBars.bottom.centered` are
+optional booleans (Center Status Bar). Missing values default to `false`. When
+`true`, that bar draws every non-empty slot as one centered row in slot order.
+`readerStatusBars.top.separator` and `readerStatusBars.bottom.separator` pick the
+glyph between items: bullet `•` (`0`), en dash `–` (`1`), or `|` (`2`). Missing
+or invalid values fall back to the bullet. Bar height and reader pagination are
+unaffected. These fields round-trip through settings export/import and the web
+status-bar editor.
+
 `readerStatusBars.top.battery`, `readerStatusBars.bottom.battery`, and the root
 `displayBatteryStyle` select how a Battery slot renders in that bar: Icon + %
 (`0`), Icon Only (`1`), or % Only (`2`). Invalid values fall back to Icon + %.
@@ -47,7 +117,15 @@ Word Spacing preserves saved values `0..4`. Values `5..8` encode levels `-1..-4`
 
 ## TXT `index.bin`
 
-Version 5 adds signed `characterSpacing` (-5..5) after the source file size in the index header. A changed spacing value or older version rebuilds pagination around the stored text position.
+Version 9 rebuilds page offsets for ruled rows centered on the main letter body. Its binary layout matches version 8.
+
+Version 8 rebuilds page offsets for the one-pixel shift in ruled text. Its binary layout matches version 7.
+
+Version 7 rebuilds page offsets for the updated ruled baseline. Its binary layout matches version 6.
+
+Version 6 appends two signed 32-bit values after the page count and before page offsets. Ruled pages store their viewport height and requested row height in pixels. Unruled pages store -1 and 0.
+
+Version 5 adds signed `characterSpacing` (-5..5) after the source file size in the index header. A changed spacing value or older version rebuilds pagination around the stored text position. Home reads this same header before displaying reading progress.
 
 ## TXT `progress.bin`
 
@@ -80,6 +158,11 @@ layout may shift the destination page.
 
 ## `/.crosspoint/home_carousel_cache_<index>.bin`
 
+### Version 7
+
+Lift the carousel artwork to leave room for the reading details above the menu.
+Version 6 snapshots rebuild automatically; the binary layout is unchanged.
+
 ### Version 6
 
 The v1.6.1 release normalizes development version 8 to version 6, one step
@@ -108,37 +191,83 @@ the stem-darkening toggle. Missing families use automatic hinting, grayscale
 output, the default interpreter, and no outline adjustments. The file currently
 keeps at most 24 modified family profiles to bound RAM use while settings are open.
 
+## Publisher font extraction cache
+
+Each book cache keeps at most two extracted unprotected publisher-font files per
+face: `publisher-font-<face>.a` and `.b`, each paired with a `.meta` marker.
+The marker is 52 bytes: `BKF1` magic, little-endian flags, source ZIP CRC-32,
+compressed size, uncompressed size, extracted file size, the scalable-font
+content fingerprint, a sequence number, the exact 16-byte Adobe obfuscation
+key (zeroed when unused), and an FNV-1a checksum of bytes 0–47. Only flag bit 0
+(Adobe-obfuscated) is defined; unknown flags invalidate the marker. The face is
+reusable only when the source identity, extracted size, and Adobe key match and
+the font parser returns the recorded fingerprint. Missing, truncated, corrupt,
+or mismatched markers cause extraction to be rebuilt. Hidden `.tmp` files are
+staging files and are not cache entries.
+
+New output is written and parsed in a staging file before it replaces the older
+of the two slots. That keeps the newest complete extraction available if an SD
+write, close, or font parse fails. The next successful replacement removes the
+older slot, so repeated EPUB updates do not grow the cache directory. Protected
+AES/LCP-protected font resources are extracted to a session file and removed
+when the reader closes because their content key is not exposed to the cache.
+Adobe-obfuscated fonts can be reused because their public package-UUID-derived
+16-byte transform key is recorded exactly; a changed identifier invalidates the
+cached bytes even when the encrypted ZIP member is unchanged. These files are
+disposable and rebuild automatically; no section-cache reset is needed.
+Section pages retain the CSS family and point size per word. Cache replay checks
+the saved face signature, then registers only the exact sizes requested when
+those words are rendered.
+
+## `/.crosspoint/sleep_<hash>.bmp`
+
+Custom sleep images are converted to native 1-bit or 2-bit BMPs using the selected
+Fit/Crop mode. The rebuildable cache key includes the source path, a streamed
+content fingerprint, runtime screen dimensions, sizing mode, tone profile and
+conversion version. The source is read once on each use to detect replacements
+even when FAT timestamps and file sizes are unchanged on devices without a clock. Conversion writes a temporary `.bmp.tmp` file and renames it
+only after a successful close. Removing these files forces conversion on next use.
+No EPUB cache reset is needed.
+
 ## `/.crosspoint/sleep-image-index/<directory-hash>-{bmp,all}.idx`
 
-### Version 1
+### Version 2
 
 `ImageFolderIndex` (`src/activities/boot_sleep/ImageFolderIndex.{h,cpp}`) keeps
 a compact, rebuildable index per indexed folder. It backs both the sleep-image
 folder and the boot-screen folder (`/bootscreen` or `/.bootscreen`); the
 directory name predates the boot-screen use and was kept as-is so existing
-sleep caches aren't orphaned by an unrelated rename. The index avoids walking
-a folder on every selection while using only one fixed-size record at a time
-in RAM. `bmp` contains BMP files and `all` contains BMP and PNG files (sleep's
-Page Overlay mode only; the boot screen is BMP-only and always uses a `bmp`
-index). The `validated` header flag means BMP headers were checked while
-rebuilding after a failed render.
+sleep caches aren't orphaned by an unrelated rename. The index uses only one
+fixed-size filename record at a time in RAM. `bmp` contains BMP files and `all`
+contains BMP and PNG files (sleep's Page Overlay mode only; the boot screen is
+BMP-only and always uses a `bmp` index). The `validated` header flag means BMP
+headers were checked while rebuilding after a failed render.
 
-The index is disposable: a missing, malformed, or stale selected entry causes
-one rebuild and then the caller falls back to its directory scan. File
-transfer, file-browser, and preferred-folder changes invalidate affected
-indexes via `ImageFolderIndex::invalidateForPath()`. Files added or changed
-directly on the SD card have no notification path; they are picked up when a
-cached entry is found missing or when an index is otherwise rebuilt.
+Version 2 appends an ordered folder fingerprint to the packed header; version 1
+indexes rebuild automatically. On each sleep-image selection, the firmware walks
+the folder's direct children and fingerprints eligible filenames, file sizes and
+modification times. Additions, deletions, renames, replacements and changes to
+directory order refresh the index on the next selection, including direct SD
+copies. This costs a metadata walk per sleep, without decoding every image.
+Boot-screen selection retains its existing cached/random selection policy.
+
+The index is disposable. File-transfer, file-browser and preferred-folder changes
+invalidate indexes; USB Drive invalidates them before detaching the filesystem
+for raw host access (normal filesystem access resumes after reboot).
+Invalidation preserves the separate deck checkpoints for unchanged collections.
+If index/selection I/O or allocation fails, sleep retains its older scan/random fallback;
+the full-deck guarantee requires a writable cache and renderable images.
 
 ```c++
 struct ImageFolderIndexHeader {
     char magic[4];       // "CSIX"
-    u8 version;          // 1
+    u8 version;          // 2
     u8 flags;            // bit 0: BMP+PNG, bit 1: BMP headers validated
     u16 pathLength;
     u16 recordCount;
     u16 recordSize;      // sizeof(ImageFolderIndexRecord)
     u32 recordsOffset;   // sizeof(header) + pathLength
+    u64 fingerprint;     // ordered eligible filename/size/modification-time hash
     char directory[pathLength];
 };
 
@@ -150,14 +279,79 @@ struct ImageFolderIndexRecord {
 };
 ```
 
+### Sleep shuffled deck (`<index-path>.deck`), version 1
+
+Sleep images are drawn uniformly from the remaining images, which is equivalent
+to shuffling a deck and dealing every card once. A packed checkpoint stores one
+bit per index record (least significant bit first; 1 = attempted/skipped) plus this header:
+
+```c++
+struct SleepImageDeckHeader {
+    char magic[4];       // "CSDK"
+    u8 version;          // 1
+    u64 fingerprint;     // index fingerprint
+    u16 count;           // number of indexed candidates
+    u16 lastIndex;       // last displayed image, or 65535 before any display
+    u8 hasDisplayed;     // a successful display in the current round (0 or 1)
+    u64 checksum;        // FNV-1a over preceding header bytes and bitmap
+    u8 drawn[(count + 7) / 8];
+};
+```
+
+Numeric fields are little-endian, without padding. The checkpoint survives deep
+sleep and restart. Once all cards are drawn the bitmap clears; with more than one
+eligible image, the first successful display excludes the previous round's last
+displayed image, even if earlier attempts in the new round failed. Changes to the
+collection start a fresh deck; normal BMP and Page Overlay collections have
+independent checkpoints. Hidden files and subfolders are excluded, as before.
+Sleep retries retain the same index positions and deck: BMP validation and the
+BMP-only retry after a PNG failure filter the remaining cards, without resetting
+the round. Validation skips all known-malformed BMPs for the round; temporary
+BMP-only filtering leaves untried PNGs available. An exhausted retry subset does
+not bypass the deck through a random
+scan. The existing root/default screen remains available when no retry can draw.
+
+The bitmap needs `ceil(count / 8)` bytes of temporary heap (125 bytes for 1,000
+images, capped at 8,192 bytes for 65,535 images), freed before rendering. Retry
+filtering temporarily uses a second bitmap of the same size. After each render
+attempt, the drawn bit is saved; only a successful render updates the last
+displayed index. This consumes failed images without falsely counting them as
+displayed for boundary protection. Each attempt writes a synced temporary
+checkpoint and publishes it through the shared atomic
+file helper, retaining `.bak` until publication succeeds. A remaining backup is
+recovered before reading; a malformed or checksum-invalid checkpoint starts a
+fresh deck. Deleting `/.crosspoint/sleep-image-index/` resets indexes and decks.
+
 ## `/.crosspoint/library.idx`
 
-### Version 7
+### Version 10
 
-Version 7 preserves the version 6 layout but invalidates extracted metadata to
-resolve EPUB3 series refinements by collection ID. The next Library scan reparses
-EPUB metadata when enabled, preserving first-seen history during reconciliation.
-The persistent metadata cache is also invalidated, so it cannot restore stale series.
+Version 10 keeps the version 9 layout and rebuilds the Library index to exclude
+root-level `My Clippings.txt` and `crash_report.txt` case-insensitively. Files
+with these names in other folders stay indexable. Version 9 remains readable
+for reconciliation, preserving arrival history and metadata. No files are removed.
+
+### Version 9
+
+Version 9 keeps the release version 7 and development version 8 layout and
+rebuilds the Library index to exclude
+root resource folders (`fonts`, `dictionaries`, `plugins`, `sleep`, and
+`sleep-overlay`) case-insensitively. Nested folders with those names remain
+indexable. Versions 7 and 8 remain readable for reconciliation to preserve
+arrival order and reuse metadata; no source files are removed. Version 8 is
+reserved for the earlier development scan policy so those indexes also rebuild.
+
+### Version 7 (2.0.0)
+
+The release normalizes development versions 7–8 to one step after v1.6.1's
+version 6. The binary layout is unchanged. Library rebuilds exclude `XTCache`
+and `System Volume Information` directories regardless of FAT name casing,
+and reparse EPUB3 series refinements by collection ID. Version 6 remains
+readable for reconciliation, preserving first-seen history. The metadata
+cache also advances from version 1 to 2 so stale series cannot be restored.
+Development version 8 has the same layout and is also accepted for
+reconciliation only, preserving its first-seen history while rebuilding to
+release version 7. Rebuilding never deletes source books or system directories.
 
 ### Version 6
 
@@ -454,7 +648,7 @@ if (parsedSize != fileSize) {
 
 ## `reader_settings.bin`
 
-### Version 13
+### Version 17
 
 Each EPUB cache directory may contain `reader_settings.bin`. Missing files mean
 the book uses global Reader settings and the default auto-page-turn interval.
@@ -479,6 +673,17 @@ Version 11 appends the image-grayscale toggle after the mask and moves the SD-fo
 mask bit from 18 to 19. Older records retain their existing overrides and inherit
 the global image-grayscale setting. This drawing-only setting does not invalidate
 EPUB layout or image caches.
+Version 17 appends `u8 wordHoldAction` when the book overrides the global
+Long-press Text setting. Books that use the global setting are still saved as
+version 16. Versions 1–16 inherit the global action. This setting does not
+affect EPUB layout caches.
+
+Version 16 appends `u8 ruledLines` (0 Off, 1 Light, 2 Medium, 3 Dark), with override bit 24. Older books inherit the global setting. Changing the shade redraws the page using its existing layout.
+
+Version 15 appends `u8 twoToneTextAA` (0 off, 1 on), with override bit 23. Older records inherit the global EEGO text AA quality. Changing it preserves the EPUB layout cache.
+
+Version 14 appends `u8 textDarkness` (0 Normal, 1 Dark, 2 Darker), with override bit 22. Older records inherit global text darkness. This affects glyph shading only; existing EPUB layout caches remain valid.
+
 Version 13 appends `u8 publisherFonts` (0 Off, 1 Ignore Body Font, 2 All Text), with override bit 21. Versions 1–12 retain their previous fields and inherit the global publisher-font mode.
 
 Version 12 appends `u8 characterSpacing` (0–10 encodes -5–+5, default 5), with override bit 20. Existing field bits, including the SD font at bit 19, stay unchanged. Older records inherit global character spacing. Each displayed step adjusts inter-character gaps by half a pixel; spaces keep their word-spacing behavior.
@@ -493,7 +698,7 @@ fallback successfully opens a difficult book.
 
 ```c++
 struct ReaderSettingsBin {
-    u8 version; // 12
+    u8 version; // 16 or 17
     u8 flags;   // bit 0 = at least one custom reader field, bit 1 = custom auto-page-turn interval, bit 2 = render mode override, bit 3 = dictionary font override, bit 4 = Safe Mode override
     u16 autoPageTurnSeconds;
     u8 renderMode; // 0 = CrossInk Default, 1 = Balanced, 2 = Light
@@ -510,7 +715,7 @@ struct ReaderSettingsBin {
     u8 embeddedStyle;
     u8 hyphenationEnabled;
     u8 textAntiAliasing;
-    u8 imageRendering;
+    u8 imageRendering; // 0 = display, 1 = placeholder, 2 = hide
     u8 extraParagraphSpacing;
     u8 forceParagraphIndents;
     u8 focusReadingEnabled;
@@ -523,8 +728,18 @@ struct ReaderSettingsBin {
     u32 readerSettingsOverrideMask; // bits 0-17 = snapshot fields excluding snapshotRenderMode; bit 18 = imageGrayscale; bit 19 = sdFontFamilyName
     u8 imageGrayscale; // 0 = BW only, 1 = grayscale (default)
     u8 characterSpacing; // 0..10 encodes -5..+5; override bit 20
+    u8 publisherFonts; // 0..2; override bit 21
+    u8 textDarkness; // 0 Normal, 1 Dark, 2 Darker; override bit 22
+    u8 twoToneTextAA; // 0 off, 1 on; override bit 23
+    u8 ruledLines; // 0 Off, 1 Light, 2 Medium, 3 Dark; override bit 24
+    u8 wordHoldAction; // version 17 only: 0 Look Up, 1 Clip, 2 Ask
 };
 ```
+
+The Images UI combines `imageRendering` and `imageGrayscale` without changing
+these stored fields or override bits. **Display** uses `(0, 1)` and
+**Display (B&W)** uses `(0, 0)`. The global settings JSON retains the same pair;
+web settings expose the combined choices in display order.
 
 ## Sync files
 
@@ -543,13 +758,13 @@ valid remains the file starts fresh (see below). Integers are little-endian.
 
 Books whose local state changed since their last successful upload.
 
-| Field | Type | Notes |
-| --- | --- | --- |
-| version | `uint8` | `1` |
-| entries | repeated | until the CRC |
-| entry.mask | `uint8` | `1` progress, `2` reading stats, `4` clippings |
-| entry.path | `uint16` length + bytes | absolute book path, at most 1024 bytes |
-| crc | `uint32` | |
+| Field      | Type                    | Notes                                          |
+| ---------- | ----------------------- | ---------------------------------------------- |
+| version    | `uint8`                 | `1`                                            |
+| entries    | repeated                | until the CRC                                  |
+| entry.mask | `uint8`                 | `1` progress, `2` reading stats, `4` clippings |
+| entry.path | `uint16` length + bytes | absolute book path, at most 1024 bytes         |
+| crc        | `uint32`                |                                                |
 
 Entries are only added while a sync account exists, and stats/clippings bits
 only while their What to Sync toggle is on. An entry is removed when its mask is
@@ -559,24 +774,24 @@ in `sync_state.bin` are reset so they run again.
 
 ### `/.crosspoint/sync_state.bin` (version 2)
 
-| Field | Type | Notes |
-| --- | --- | --- |
-| version | `uint8` | `1` |
-| baseUrl | `uint16` length + bytes | account this state belongs to |
-| username | `uint16` length + bytes | |
-| flags | `uint8` | bit 0 stats caught up, bit 1 clippings caught up |
-| statsCatchupId | `uint32` | non-zero while a stats catch-up is unfinished |
-| clippingsCatchupId | `uint32` | same for clippings |
-| nextStampId | `uint32` | next catch-up/walk id; random start, never reused |
-| scopes | repeated | version 2: prepared sync scopes, until the CRC |
-| scope.path | `uint16` length + bytes | folder, or `/` for the whole card; at most 255 bytes |
-| scope.flags | `uint8` | bit 0 prepared, bit 1 stats caught up, bit 2 clippings caught up |
-| scope.cursor | `uint32` | change feed cursor for this scope |
-| scope.lastSynced | `uint32` | stamp id of the last sync; the oldest is dropped beyond 32 scopes |
-| scope.walkId | `uint32` | non-zero while the scope's first walk is unfinished |
-| scope.statsCatchupId | `uint32` | unfinished stats catch-up for this scope |
-| scope.clippingsCatchupId | `uint32` | unfinished clippings catch-up for this scope |
-| crc | `uint32` | |
+| Field                    | Type                    | Notes                                                             |
+| ------------------------ | ----------------------- | ----------------------------------------------------------------- |
+| version                  | `uint8`                 | `1`                                                               |
+| baseUrl                  | `uint16` length + bytes | account this state belongs to                                     |
+| username                 | `uint16` length + bytes |                                                                   |
+| flags                    | `uint8`                 | bit 0 stats caught up, bit 1 clippings caught up                  |
+| statsCatchupId           | `uint32`                | non-zero while a stats catch-up is unfinished                     |
+| clippingsCatchupId       | `uint32`                | same for clippings                                                |
+| nextStampId              | `uint32`                | next catch-up/walk id; random start, never reused                 |
+| scopes                   | repeated                | version 2: prepared sync scopes, until the CRC                    |
+| scope.path               | `uint16` length + bytes | folder, or `/` for the whole card; at most 255 bytes              |
+| scope.flags              | `uint8`                 | bit 0 prepared, bit 1 stats caught up, bit 2 clippings caught up  |
+| scope.cursor             | `uint32`                | change feed cursor for this scope                                 |
+| scope.lastSynced         | `uint32`                | stamp id of the last sync; the oldest is dropped beyond 32 scopes |
+| scope.walkId             | `uint32`                | non-zero while the scope's first walk is unfinished               |
+| scope.statsCatchupId     | `uint32`                | unfinished stats catch-up for this scope                          |
+| scope.clippingsCatchupId | `uint32`                | unfinished clippings catch-up for this scope                      |
+| crc                      | `uint32`                |                                                                   |
 
 Version 1 files (no scopes) are read and rewritten as version 2. A different
 base URL or username reads as a fresh state (catch-ups and first walks run
@@ -593,15 +808,15 @@ compaction) still use the `.tmp` swap. A confirmed Document Matching change
 deletes it, together with `sync_parked.bin` and every scope's cursor, first walk
 and catch-ups in `sync_state.bin`.
 
-| Field | Type | Notes |
-| --- | --- | --- |
-| version | `uint8` | `1` |
-| method | `uint8` | `DocumentMatchMethod`; another method reads as an empty map |
-| generation | `uint32` | changes whenever the file is created anew, compacted, or rebuilt after a corrupt entry |
-| headerCrc | `uint32` | CRC32 of the 6 bytes above |
-| entry.id | 16 bytes | raw KOReader document MD5 |
-| entry.path | `uint8` length + bytes | absolute book path, at most 255 bytes |
-| entry.crc | `uint32` | CRC32 of the entry's id, length and path |
+| Field      | Type                   | Notes                                                                                  |
+| ---------- | ---------------------- | -------------------------------------------------------------------------------------- |
+| version    | `uint8`                | `1`                                                                                    |
+| method     | `uint8`                | `DocumentMatchMethod`; another method reads as an empty map                            |
+| generation | `uint32`               | changes whenever the file is created anew, compacted, or rebuilt after a corrupt entry |
+| headerCrc  | `uint32`               | CRC32 of the 6 bytes above                                                             |
+| entry.id   | 16 bytes               | raw KOReader document MD5                                                              |
+| entry.path | `uint8` length + bytes | absolute book path, at most 255 bytes                                                  |
+| entry.crc  | `uint32`               | CRC32 of the entry's id, length and path                                               |
 
 A torn append only loses that entry: the next record finds the partial tail and
 rewrites the file before appending. If the main file is missing after a crash
@@ -620,39 +835,39 @@ whose CRC does not match (torn write, or zeroed by a removal) is empty. There is
 no file header or file CRC. Removing the last valid entry deletes the file, so
 opening a book with nothing kept stops at the missing file.
 
-| Offset | Field | Type | Notes |
-| --- | --- | --- | --- |
-| 0 | version | `uint8` | `1`; `0` = empty slot |
-| 1 | hashCount | `uint8` | 1-4 |
-| 2 | flags | `uint8` | bit 0: rich position present |
-| 3 | reserved | `uint8` | |
-| 4 | hashes | 4 x 16 bytes | raw document MD5s: canonical first, then aliases |
-| 68 | percentage | `float` | |
-| 72 | timestamp | `int64` | remote write time |
-| 80 | pctQ | `uint32` | rich position |
-| 84 | spine, page, pages, paragraph | 4 x `uint16` | rich position; paragraph 0 = none |
-| 92 | device | 32 bytes | remote device name, NUL-padded |
-| 124 | xpath length | `uint16` | at most 252; longer positions are not parked |
-| 126 | xpath | 252 bytes | |
-| 380 | crc | `uint32` | CRC32 of bytes 0-379 |
+| Offset | Field                         | Type         | Notes                                            |
+| ------ | ----------------------------- | ------------ | ------------------------------------------------ |
+| 0      | version                       | `uint8`      | `1`; `0` = empty slot                            |
+| 1      | hashCount                     | `uint8`      | 1-4                                              |
+| 2      | flags                         | `uint8`      | bit 0: rich position present                     |
+| 3      | reserved                      | `uint8`      |                                                  |
+| 4      | hashes                        | 4 x 16 bytes | raw document MD5s: canonical first, then aliases |
+| 68     | percentage                    | `float`      |                                                  |
+| 72     | timestamp                     | `int64`      | remote write time                                |
+| 80     | pctQ                          | `uint32`     | rich position                                    |
+| 84     | spine, page, pages, paragraph | 4 x `uint16` | rich position; paragraph 0 = none                |
+| 92     | device                        | 32 bytes     | remote device name, NUL-padded                   |
+| 124    | xpath length                  | `uint16`     | at most 252; longer positions are not parked     |
+| 126    | xpath                         | 252 bytes    |                                                  |
+| 380    | crc                           | `uint32`     | CRC32 of bytes 0-379                             |
 
 ### `<book cache>/sync.bin` (version 2)
 
 In the book's `epub_<hash>/` or `xtc_<hash>/` folder; only written when that
 folder already exists.
 
-| Field | Type | Notes |
-| --- | --- | --- |
-| version | `uint8` | `1` |
-| hasId | `uint8` | `1` when `id` is valid |
-| method | `uint8` | `DocumentMatchMethod` the id was computed with |
-| id | 16 bytes | raw KOReader document MD5 |
-| fileSize | `uint32` | book size when `id` was computed; a different size recomputes it |
-| statsStamp | `uint32` | stats catch-up id that last sent this book |
-| clippingsStamp | `uint32` | clippings catch-up id that last sent this book |
-| walkStamp | `uint32` | version 2: first-walk id that finished this book |
-| idsGeneration | `uint32` | version 2: `sync_ids.bin` generation the book was recorded in; 0 = not recorded |
-| crc | `uint32` | |
+| Field          | Type     | Notes                                                                                |
+| -------------- | -------- | ------------------------------------------------------------------------------------ |
+| version        | `uint8`  | `1`                                                                                  |
+| hasId          | `uint8`  | `1` when `id` is valid                                                               |
+| method         | `uint8`  | `DocumentMatchMethod` the id was computed with                                       |
+| id             | 16 bytes | raw KOReader document MD5                                                            |
+| fileSize       | `uint32` | book size when `id` was recorded; binary matching samples the current file at lookup |
+| statsStamp     | `uint32` | stats catch-up id that last sent this book                                           |
+| clippingsStamp | `uint32` | clippings catch-up id that last sent this book                                       |
+| walkStamp      | `uint32` | version 2: first-walk id that finished this book                                     |
+| idsGeneration  | `uint32` | version 2: `sync_ids.bin` generation the book was recorded in; 0 = not recorded      |
+| crc            | `uint32` |                                                                                      |
 
 Version 1 records are read with both new fields 0.
 
@@ -664,7 +879,7 @@ the replacement has the same file size. No binary format version changes.
 
 ## `/.crosspoint/clippings/<bookType>_<crc32(path)>.bin`
 
-### Versions 1-4
+### Versions 1-7
 
 Clipping files store the per-book EPUB clipping list used by the reader. A
 saved clipping is also what CrossInk renders as an in-reader highlight; there is
@@ -682,11 +897,14 @@ example:
 
 Binary layout:
 
-- `[0]` version (`1`, `2`, `3`, or current version `4`)
+- `[0]` version (`1`, `2`, `3`, `4`, `5`, `6`, or current version `7`)
 - `[1-2]` clipping count (`uint16_t` LE, maximum `256`)
 - book title (`String`)
 - book author (`String`)
 - book path (`String`)
+- version 5: pending deletion count (`uint16_t` LE, maximum `256`), then that
+  many server clipping IDs (`String`, 1–64 printable ASCII bytes each)
+- version 6 uses the same deletion list with a 16-byte scope prefix on each ID
 - repeated clipping records:
   - `spineIndex` (`uint16_t` LE)
   - `startPage` (`uint16_t` LE)
@@ -696,14 +914,22 @@ Binary layout:
   - `endWordIndex` (`uint16_t` LE)
   - `wordCount` (`uint16_t` LE)
   - `paragraphIndex` (`uint16_t` LE, `UINT16_MAX` when unavailable)
-  - `timestamp` (`uint32_t` LE, seconds since firmware boot when saved)
-  - versions 3-4: reader layout signature (`uint32_t` LE; font, spacing,
+  - `timestamp` (`uint32_t` LE, Unix UTC seconds; `0` when no valid clock is
+    available; older records may contain boot-relative seconds)
+  - versions 3–7: reader layout signature (`uint32_t` LE; font, spacing,
     viewport, and other section-layout inputs)
-  - version 4: table selection (`uint16_t` LE; `UINT16_MAX` for non-table text)
+  - versions 4–7: table selection (`uint16_t` LE; `UINT16_MAX` for non-table text)
+  - version 7: `sourceStart`, `sourceEnd` (`uint32_t` LE each), a half-open
+    source character range; both `UINT32_MAX` when not yet known. The pair
+    `UINT32_MAX, 0` blocks whole-word migration for an ambiguous subword range
+  - version 5: server clipping ID (`String`, maximum 64 bytes; empty for a
+    local selection that has never been prepared for upload), then a local
+    upload marker (`uint8_t`, `0` or `1`; imported records retain `0`)
+  - versions 6–7 use the same ID and flag fields. Bit 0 marks a local upload and bit 1 indicates a 16-byte scope prefix on the stored ID.
   - `chapterTitle` (`char[48]`, null-terminated/truncated)
   - version 1: selected text (`String`; legacy files were written with a
     `512`-byte in-app limit)
-  - versions 2-4: selected-text length (`uint16_t` LE) followed by that many
+  - versions 2–7: selected-text length (`uint16_t` LE) followed by that many
     UTF-8 bytes (the current in-app limit is `4096` bytes, defined by
     `CLIPPING_TEXT_MAX`)
 
@@ -712,30 +938,282 @@ The clipping selector has a separate navigation bound: it exposes at most
 selection window for low-memory devices, not a character-count limit. The
 selected text is still stored separately and is limited to `4096` UTF-8 bytes.
 
-CrossInk uses the stored spine/page/paragraph fields as anchors, then searches
-near that location for the stored clipping text after relayout. This is similar
-to keeping both a DOM position and a text quote in a web app: the numeric
-position gives a fast starting point, while the text makes jumps and highlights
-survive font, layout, or page-count changes when possible.
+Version 7 adds stable source ranges: zero-based Unicode codepoint positions in
+that spine item's decoded body text. Head/style/script/title and ruby fallback
+`rp` text do not count; CSS-hidden body text and ruby annotations do count.
+Synthetic list markers and layout-inserted hyphens do not consume source
+positions. NFC composition, removed soft hyphens/BOMs, and hidden inline runs
+retain their original source character counts. Compact low-memory table tokens
+with hidden inline gaps keep unknown coordinates rather than guessing them.
+Rendered words retain these ranges through wrapping, bidi reordering, reading
+aids, and both complete and partial page caches. Highlight rendering checks
+source-range overlap, so matching phrases elsewhere cannot acquire a marker.
+Clipping jumps verify source ranges in a bounded neighborhood of the estimated
+page. The older visible-text progress coordinate remains separate and unchanged.
 
-Version 3 records which reader layout produced the numeric page/word anchor.
-When that signature differs, CrossInk ignores the stale numeric range and
-matches the saved text instead, including when both layouts happen to have the
-same total page count. Legacy records without a layout signature use text
-matching rather than trusting ambiguous numeric ranges. Version 4 adds the
-table selection field; versions 1-3 remain readable.
+Versions 1–6 remain readable and rewrite as version 7 without discarding text,
+IDs, or deletion scopes. An old clipping can gain source endpoints when its
+saved page/word coordinates and layout signature are still verifiable, and
+streamed comparisons confirm that the saved quote contains the complete outer
+words. Simple dictionary subword selections use their exact character bounds;
+interior bounds in a composed/stripped token without an exact map remain
+unresolved instead of expanding onto neighboring text. Endpoints
+are collected in memory and saved at the existing store save/unload boundary.
+Ambiguous old layouts do not trigger text-based highlight guessing; restoring
+the original layout and visiting the selected pages enables this migration.
+Legacy clipping jumps can still use nearby quote searches.
+
+The two new fields cost eight bytes per clipping record (up to 2 KiB for 256
+records). Word source ranges share each rendered line's existing arena, at eight
+bytes per word, and selection metadata carries the same two integers.
+
+Version 6 binds each selection to its server, account and document when first
+prepared for upload or imported. A new local selection gets a random 128-bit
+ID before its first upload. The reader keeps the ID on SD alongside the text.
+Two selections of identical text have independent IDs. A deletion travels only
+to its original destination and stays queued across account switches and book
+moves until that destination accepts it. A book can hold up to 256 pending deletions.
+
+Versions 1–5 remain readable. For previously uploaded local selections,
+migration preserves the recorded ID or the legacy timestamp/text hash. If
+multiple old selections share that ID, the first keeps it and the others get
+new IDs. An unscoped v5 import can be bound by a matching live ID and passage.
+V5 deletion records contain no destination, so upgrading skips these entries.
+A remote highlight deleted offline before the upgrade may reappear on replay.
+
+Version 7 exchanges stable ranges through the existing optional `start_offset`
+and `end_offset` API fields, preserving source positions across devices without
+trusting another device's page layout. Missing offsets remain unknown.
+
+Two-way sync exchanges these per-book records, including tombstones, through
+`/api/v1/clippings/:document?cursor=…&limit=1&format=reader`. The v2 revision
+cursor pages even changes made in the same second. Each applied page checkpoints a cursor in a CRC-protected
+`/.crosspoint/clipping-sync/epub_<crc32(path)>.bin` sidecar (version `uint8_t=2`, 16 ASCII hex bytes of scope
+fingerprint, `uint64_t` revision, trailing CRC32). Its scope hashes the server
+URL, username and document ID; changed accounts/servers/documents or lost sidecars
+restart at zero. Failed writes replay safely by ID; Back is checked between
+requests. A full book defers additions and replays once after later deletions,
+without skipping an unhandled addition. Sidecars are optional download caches;
+losing one only repeats the merge. Bulk Sync Books,
+Sync Folder and Sync Clippings check local EPUBs even if they have no clippings
+yet. Downloads are applied one record at a time after TLS is released, retain
+local selections, respect the 256 live-selection limit and resolve highlights
+against saved text when device layouts differ. Imported selections are not
+uploaded again, preserving server-only notes, colors and source offsets.
 
 Creating a clipping also appends a Kindle-style export entry to
 `/My Clippings.txt` on the SD-card root. That text export can keep up to `2000`
 bytes of the selected text and is append-only. Removing a clipping from the
 reader deletes or rewrites only the binary clipping file; it does not remove
-previous entries from `/My Clippings.txt`.
+previous entries from `/My Clippings.txt`. Downloading or deleting synced
+clippings never reads, appends to, rewrites or imports that text export.
 
 When CrossInk moves an EPUB through its built-in move-to-Read flow, it rewrites
 the clipping file under the new path-derived name and removes the old one. If a
 book is renamed or moved outside CrossInk, the path hash changes, so the old
 clipping file may no longer be associated with the book until the file is moved
 back or the clipping store is migrated.
+
+## EPUB `progress.bin` and alternating save slots
+
+EPUB progress uses `progress.bin` and `progress.bin.bak` as alternating slots.
+The newest valid sequence wins. A save overwrites only the other slot, without
+truncating an existing same-size file or rotating directory entries. A short
+write or CRC failure leaves the preceding complete slot readable. Unchanged
+progress is not written; existing progress-save debounce remains in effect.
+
+Each new record is 20 bytes, little-endian:
+
+| Offset | Bytes | Value                                             |
+| ------ | ----- | ------------------------------------------------- |
+| 0      | 2     | Spine index                                       |
+| 2      | 2     | Page index                                        |
+| 4      | 2     | Page count                                        |
+| 6      | 4     | Visible-text offset, zero if absent               |
+| 10     | 1     | Marker `0xC5`                                     |
+| 11     | 1     | Flags: bit 0 means visible-text offset is present |
+| 12     | 4     | Sequence, compared modulo 2^32                    |
+| 16     | 4     | IEEE CRC-32 of bytes 0–15                         |
+
+Legacy 4-, 6-, and 10-byte records remain readable. Migration writes the other
+slot first so an interrupted first save cannot destroy the only legacy copy.
+Versioned records take precedence over legacy records. Downgrading firmware
+can expose a position one save behind; after a downgrade, legacy writes do not
+override a surviving versioned slot on re-upgrade. Export or back up both slots
+before switching firmware. This change does not invalidate EPUB layout caches.
+TXT and XTC progress formats are unchanged.
+
+When opening an EPUB with no CrossInk progress slots, CrossInk can also read
+a legacy progress record from CrossPoint's
+`epub_<legacy-path-hash>_<file-size>_<packed-FAT-modification-time>/progress.bin`.
+Only the exact key for the current EPUB is used, and a missing timestamp
+disables this fallback. CrossPoint's original files stay untouched; normal
+reader saves go to CrossInk's own slots. A renamed, replaced, or re-timestamped
+book may no longer match. Other files in the CrossPoint cache are not imported.
+
+### EPUB `progress-path.bin`
+
+This optional file in an EPUB cache lets progress sync find the book without
+walking the SD card. It uses the SyncFiles format with a trailing CRC. The
+payload is a one-byte version (1) and a length-prefixed absolute EPUB path
+(`uint16` length followed by at most 1024 bytes). Progress is still validated
+from the existing save slots. Sync checks that the stored path hashes to the
+cache directory and that the EPUB exists.
+
+CrossInk records the path on progress writes and updates it on in-app moves
+and renames. When a usable older cache lacks a valid path, sync can rediscover
+it by walking the card and repair the association for later runs. Orphan lookups are
+remembered in retained memory until the card is reconciled, files change
+through the reader, or the reader cold-boots after external card edits.
+
+## Reading-stat device ownership
+
+Reading stats now use device-qualified paths. The qualifier is the same hardware
+identity used by stats uploads: `crossink-` followed by the twelve lowercase hex
+MAC digits. Only the current reader's paths are read, updated, reset, or uploaded:
+
+- `/.crosspoint/global_stats_<reader>.bin` (and `.bak`/`.tmp`).
+- Per-book `stats_v10_<reader>.bin`, older versioned variants, and
+  `stats_<reader>.bin` inside the book cache directory.
+- `/.crosspoint/daily_reading_<reader>/` for daily counters.
+- `/.crosspoint/reading_sessions_<reader>/` for the session outbox.
+
+Ownership is carried by the path, including when just one device-qualified file is copied.
+Copied files remain stored for their original reader; the receiving reader starts
+its own local counters. This prevents stale copied totals from replacing or
+adding to the original reader's totals on the server. Foreign pending sessions
+are retained rather than uploaded under the receiving reader's identity.
+
+For pre-ownership firmware, `stats_origin.bin` records the legacy owner at the
+`.crosspoint` root, and in a book cache when its legacy stats are encountered.
+Its SyncFiles payload is version 1 (`uint8_t`) followed by the zero-padded
+32-byte reader ID and the standard trailing CRC32. The root claim protects legacy
+books not opened yet; the per-book claim also survives a cache-folder-only copy.
+Claims are committed before moving legacy files. The owner migrates primary,
+backup, and temporary files by rename, or the whole daily/outbox directory.
+An incomplete initial claim can retry before any legacy file has moved; read
+errors and corrupt published claims remain protected. A failed or conflicting
+migration blocks further stats writes until restart so
+an empty failed load cannot overwrite recovered history. Cache cleanup preserves
+all device-qualified stats and origin records; if the bounded preservation list
+is full, cleanup fails before removing files.
+
+Upgrade and open a book on the original reader before copying its card to another
+reader. Old files copied before ownership was recorded cannot be attributed
+reliably; their first upgraded reader claims them. This migration does not repair
+existing duplicated server totals. Keep both slots and origin files in backups.
+No EPUB layout-cache reset is required. Reset-aware uploads described below
+require an updated Sync server.
+
+## Reading-stat save slots
+
+Local `global_stats.bin` (version 4) and per-book `stats_v10.bin` use the same alternating
+primary/`.bak` policy. Their payloads are 175 and 105 bytes,
+respectively; each slot appends a 4-byte sequence and a 4-byte IEEE CRC-32 of
+the payload plus sequence. Thus stored records are 183 and 107 bytes. Readers
+validate the entire record before choosing its sequence. The first migration
+preserves the legacy primary. Previous per-book versions and recoverable
+legacy `.tmp` files are still accepted by the migration loader.
+
+Nearby sharing and stats backups export the payload without the slot trailer.
+Updated readers can read older global payloads, including version 3; older readers
+cannot read the new version 4 payload. Both local slots must be included
+in raw SD backups. Reset deletes
+older per-book fallback files before deleting the newest slot. Global reset
+writes an empty newest snapshot through the same interruption-safe save path.
+
+### Counter identities
+
+Global version 4 appends a 16-byte opaque counter identity at offsets 159–174
+to the version 3 layout. Per-book version 7 appends the same field at offsets
+75–90 to version 6. Older supported payloads use sixteen zero bytes, the reserved
+legacy identity. Upgrading a populated snapshot keeps that identity; a missing
+snapshot or explicit local reset creates a fresh random identity. The ID and
+counters are committed in the same checksum-protected slot. Keep the ID when
+copying/restoring a snapshot; do not assign a fresh ID to existing totals.
+
+Daily counters have their own identity because global/book resets do not reset
+daily history. `daily_reading_<reader>/counter_id.bin` has SyncFiles payload
+`u8 version=1`, 16 identity bytes and CRC32 (21 bytes total). It is immutable and
+published before daily records. Existing nonempty directories without an ID
+adopt the zero legacy identity. Unreadable, corrupt or newer markers block daily
+recording/upload rather than inventing another identity for the same history.
+Monthly counter payloads remain version 2 and their sequence field is unrelated
+to the counter identity. Include this marker in daily-directory backups.
+
+Uploads retain the hardware `device_id` and send `counter_id` as 32 lowercase
+hex digits on each snapshot and each daily item. New firmware writes through
+`/api/v1/stats/counters/global` and `/api/v1/stats/counters/books`, requiring
+`counter_ids: 1` in acknowledgments. There is no fallback to legacy write URLs:
+an old server cannot silently overwrite history after dropping an unknown ID.
+The server combines lifetimes within each hardware reader, protects counters
+against stale retries, and preserves separate daily lifetimes across card resets.
+It does not download these combined totals into local upload counters.
+
+Each book/global stats instance grows by 16 bytes. Daily identity caching uses
+16 bytes plus a readiness flag; the two-slot scratch buffers grow by 32 bytes
+in total. Upload buffers remain fixed at 1536 bytes, with a 33-byte stack buffer
+for hex serialization and no new device heap allocation for identities.
+The optional nearby-sharing activity also grows by 144 bytes (eight queued
+snapshots and its local export); its existing activity allocation gate is unchanged.
+
+## `stats_v10.bin`
+
+Version 10 keeps the v8 fields through offset 94. It replaces v9's rounded
+estimate with matched EPUB sample totals: words at offsets 95–98, active seconds
+at offsets 99–102 (both `uint32_t` LE), and qualifying page count at offsets
+103–104 (`uint16_t` LE, capped at 3). The payload is 105 bytes. Estimated WPM
+appears after at least three qualifying pages and 300 sampled words. These
+counters are local and use the existing saves; they are not synced.
+
+Older versions retain their existing stats and counter identity, but start
+with no WPM samples: an old rounded estimate has no word/time totals to merge.
+
+## `stats_v9.bin`
+
+Version 9 appends the last valid EPUB estimate in words per minute (4-byte
+little-endian unsigned integer at offsets 95–98, 99 bytes total). Zero means
+unavailable. The estimate uses the existing local stats save slots and is
+not uploaded. Earlier snapshots load with an unavailable estimate and keep
+their reading totals and counter identity.
+
+## `stats_v8.bin`
+
+Version 8 appends a 4-byte EPUB pace layout signature (`uint32_t` LE) at offsets
+91–94, for a 95-byte payload. It uses the same render settings signature as EPUB
+layout. A zero signature identifies older snapshots or formats without EPUB
+layout data. An EPUB with a missing or changed signature learns its page pace
+again and keeps its recorded reading history. The signature travels with the
+pace through the local save slots. Stats uploads and EPUB layout caches use
+their existing formats.
+
+## `stats_v7.bin`
+
+Version 7 is version 6 plus the 16-byte counter ID at offsets 75–90. Its total
+payload size is 91 bytes. Reads retain version 6 checksum slots and all supported
+older migration sources. Saves write version 7; reset publishes an empty version
+7 snapshot with a new ID after removing fallback sources. EPUB caches are unchanged.
+
+## `stats_v6.bin`
+
+### Version 6
+
+Version 6 extends the 73-byte version 5 layout below to 75 bytes:
+
+- `[0]` version (`6`)
+- `[1-72]` unchanged version 5 fields
+- `[73-74]` `paceFractionMillis` (`uint16_t` LE, `0..999`)
+
+Reading pace is `avgSecondsPerForwardPage * 1000 + paceFractionMillis`
+milliseconds per forward page, capped at `65535000` ms. The fraction is zero
+at that cap. Fractional precision is preserved across updates and reopen.
+The whole-second field and sync payload retain their existing units.
+
+When absent, reads try `stats_v5.bin`, `stats_v4.bin`, then legacy `stats.bin`.
+Older payloads start with a zero fractional part. Saves write version 6 inside the checksum envelope described above;
+older versioned snapshots remain migration sources. Reset removes
+all supported versioned snapshots and recovery files to avoid restoring old
+history. This stats-only change does not invalidate EPUB layout caches.
 
 ## `stats_v5.bin`
 
@@ -768,126 +1246,311 @@ Binary layout:
 - `[41-68]` `dayOfWeekSeconds[7]` (`uint32_t` LE each)
 - `[69-72]` `estimatedTimeLeftSeconds` (`uint32_t` LE, `0` means unavailable)
 
+## EPUB decoded-image revision 2 (2.0.0)
+
+Generated covers and thumbnails end in `_v2.bmp` (adaptive thumbnails use
+`_fit_v2.bmp`); inline pixel caches end in `_v2.pxc`. This changes the cache
+identity after the progressive JPEG decoder correction, so distorted pixels
+from older firmware are not reused. Old thumbnail paths have no fallback.
+Recent-book artwork references normalize to the current thumbnail pattern
+on load, including legacy binary stores. Carousel's existing artwork key
+includes those paths and thumbnail availability, invalidating old snapshots.
+Images regenerate as needed; this does not change book paths, bookmarks,
+clippings, progress or statistics. The PXC byte layout itself is unchanged.
+
+Cover Grid uses separate `_grid_v1.bmp` thumbnails at the exact size of each
+cover slot. The converter resizes before dithering. Older Home thumbnails
+remain available to their original themes; Cover Grid regenerates as needed.
+
+## SD bitmap content-size identity
+
+SD `.cpfont` families with optional EPUB sizes include content-layout revision `1`
+in their combined reader font identity. Secondary-size ligatures remain resident
+through cache cleanup, so measurement and drawing use the same glyph substitutions.
+The new identity rebuilds existing full and partial layouts for these families;
+body-only and built-in font identities stay unchanged. No binary payload changes.
+
+On X3 and X4, larger EPUB text uses the loaded bitmap. A larger SD font no
+longer participates in the reader font identity, so cached layouts that used
+one rebuild automatically.
+
+## Inline EPUB image pixel cache (`.pxc`)
+
+Inline images use separate target-sized Gray (`_gray_v4.pxc`) and monochrome
+(`_mono_v1.pxc`) cache identities. Both use the existing 2-bit packed rows;
+monochrome stores only black (0) and white (3), including in Night Mode. Older
+pixel-cache names are ignored and can be regenerated without invalidating
+chapter layout or reading progress. Optimizer sidecars are only usable for Gray
+at their exact dimensions. PXC2 covers can also shrink by up to 10% with the
+same aspect ratio. Other size mismatches fall back to the source EPUB image.
+
+## Prepared EPUB layout
+
+Charging preparation writes `layout/prepared.bin` inside the book cache after all
+chapters are complete. Version 1 is a 48-byte little-endian record with the EPUB
+size and layout directory fingerprint as 64-bit values. The remaining fields are
+32-bit values in this order. EPUB modification time in packed FAT format, receipt
+version, section cache version, render settings signature, word layout identity,
+spine count, publisher font mask, and publisher font signature.
+
+The sibling file `charging-source-v1` in the book cache contains the 64-bit little-endian FNV-1a hash of the ZIP central directory, including each member’s CRC. A changed or missing fingerprint rebuilds derived files while preserving reading data. This also applies when a partial book has no receipt.
+
+Replacing or deleting a section through the firmware invalidates the record.
+A missing or mismatched record falls back to individual chapter cache checks.
+
 ## `section.bin`
 
-### Version 95
+### Version 135 (current development)
 
-Complete caches use `95`; suspended partial caches use `0xD0`. The payload is
-unchanged. Image-only paragraphs retain publisher alignment independently of
-the reader's prose alignment. Both cache types rebuild to refresh image positions.
+Inline ornaments respect their container width, paragraph indent and neighboring text.
+Left floats use standalone image placement. PageImage uses bit 0 of its flags byte
+for inline placement and bits 1–6 for its page link ID (zero for an unlinked
+image). Complete sections use version 135 and suspended sections use `0xA1`.
+Version 134 was used for suspended sections during ornament testing.
 
-### Version 94
+### Version 133
 
-Complete caches use `94`; suspended partial caches use `0xCF`. The payload is
-unchanged. Fieldset containers now have a default outline and padding, with
-publisher CSS taking precedence. Both cache types rebuild to apply the updated
-wrapping, box decorations, and pagination.
+Publisher lowercase fixes rebuild complete sections at version 133 and
+suspended sections at `0xA0`. Versions 130–132 are reserved for the old
+suspended formats `0x82`–`0x84`. The page payload is unchanged.
 
-### Version 93
+### Version 129
 
-Complete caches use `93`; suspended caches use `0xCE`. After the render-mode
-byte, the header adds `u8 publisherFonts`, `u32 publisherFontSignature` (face
-manifest identity), `u32 publisherFontFaces` (requested face bitmask), and
-`u32 publisherFaceSignature` (loaded face fingerprints and fallback results),
-and `u32 publisherLoadedFaces` (successfully admitted faces). Reopening gives
-previously successful faces priority before retrying fallback faces.
-The face state is captured after page layout and patched when the complete or
-partial cache is committed. Reopening restores only requested families and
-rejects cached layout if their availability or fingerprints differ.
-Text blocks add a boolean byte after their packed arena, followed by one
-`u32` CSS family hash per word when present, before the ruby count. A zero
-family keeps the reader font. Drop caps add a `u32` family hash before their text length. All older complete and partial caches rebuild.
+Closing punctuation stays attached to an explicit hyphen or em dash, including
+across inline formatting and in Focus Reading. Complete sections use version
+129 and suspended sections use `0x84` so cached pages rebuild automatically.
+The binary layout is unchanged.
 
-CSS cache revision `23` adds a four-byte family hash to each style (96 bytes
-total); defined bit 29 marks an explicit family. After the descendant rules,
-the same CSS cache contains an 8-bit face count (maximum 32). Each face stores
-a 32-bit family hash, style flags (bit 0 bold, bit 1 italic), an 8-bit path
-length and that many UTF-8 path bytes. Paths are relative to the EPUB root.
-A final `u32` points to the face count for direct font-loader access. Empty
-manifests still store the count and footer. Cache validation checks this tail;
-rules and font metadata share the existing atomic cache replacement.
+### Version 128
 
+EPUB layout accounts for positive kerning within words using SD-card fonts.
+Complete sections use version 128 and suspended sections use `0x83` so
+previously laid-out pages rebuild automatically. The binary payload is unchanged.
 
-### Version 91
+### Version 126
 
-Complete caches use `91`; suspended partial caches use `0xCC`. The payload is
-unchanged. Figure containers now apply publisher alignment and spacing, so both
-cache types rebuild to center chapter ornaments and separate them from nearby text.
+EPUB images with both CSS dimensions set now fit inside that box without
+distorting their proportions. Complete sections use version 126 and suspended
+sections use `0xEF` so previously laid-out pages rebuild automatically. The
+binary payload is unchanged.
 
-### Version 90
+### Version 125
 
-Complete caches use `90`; suspended partial caches use `0xCB`. The payload is
-unchanged. ESP32-S3 readers now apply installed bitmap sizes to EPUB text, so
-both cache types rebuild to use the updated wrapping and line heights.
+Inline publisher page markers no longer introduce a space inside a word.
+Complete sections use version 125 and suspended sections use `0xEE` so
+previously laid-out pages rebuild automatically. The binary payload is unchanged.
 
-### Version 89
+The stored word-layout identity also rebuilds older non-Light layouts on
+bitmap-only devices and older publisher-styled, non-Light layouts on
+scalable-font devices. The v2.0.0 release uses the same identity update with
+its section version. The header and page payloads keep the same format.
 
-Complete caches use `89`; suspended partial caches use `0xCA`. The payload is
-unchanged, but C3 EPUB headings and CSS font sizes now use available physical
-bitmap sizes. Both cache types rebuild to pick up the new wrapping and line
-heights. SD reader font identities include the content of the optional sizes
-that fit the memory budget, so a changed size file or a load under tighter
-memory also invalidates previously paginated sections.
+### Version 124
 
-### Version 88
+Simple EPUB tables can measure widths for up to eight logical columns before
+layout when they contain enough numeric values. Numeric cells after a spanning
+row label receive enough width for their measured text when the viewport allows
+it. Complex and nonnumeric wide tables keep the existing fallback layout.
+Complete sections use version 124 and suspended sections use `0xED`; existing
+pages rebuild automatically.
 
-Complete caches use `88`; suspended partial caches use `0xC9`. Both rebuild older caches automatically. The section header adds signed `characterSpacing` (-5..5) immediately after `wordSpacing`. Each TextBlock adds the same signed byte immediately before `initialLetterBytes`, so cached drawing retains the exact spacing used for layout. No additional per-word allocation is needed.
+### Version 123
 
-### Version 87
+CrossInk Default preserves merged cells in EPUB tables during full and
+incremental indexing. On C3 devices with an SD-card font, a dense table may
+start a new page between rows to limit the number of text lines held in RAM.
+Both indexing modes use the same page breaks. Previously indexed chapters
+rebuild on open using the book's selected rendering mode. Complete sections
+use version 123 and suspended sections use `0xEC`. Both use the existing
+table-cell payload.
 
-Publisher decorations, contextual CSS selectors, preserved whitespace and inline
-font sizes change layout. Complete caches use `87`; suspended partial caches use
-`0xC8`. Version `86` / `0xC7` already exist on another local feature branch and
-are deliberately not reused. Both old full and partial caches rebuild.
+### Version 122
 
-TextBlock adds one-byte `wordSizesPresent` and `initialLetterBytes` fields immediately before `textBytes`.
-The initial-letter prefix (0–12 bytes) stays in the first logical word for dictionary lookup and clippings; ordinary text rendering skips those bytes because the drop cap draws them separately.
-When `wordSizesPresent` is set, the arena stores one point-size byte per word after the whitespace
-bitset and before UTF-8 text; zero uses the block font. The flag is zero for
-ordinary lines, so they require no extra per-word storage. Sizes use the existing
-scalable font family and share the tallest word's baseline and line height.
+C3 uses compact-first table pagination. Complete sections use version 122 and
+partials use `0xEB` so existing pages rebuild using the new layout policy. The
+binary format and reading progress are unchanged.
 
-Page tags `5` and `6` are drop caps and border boxes. Drop caps contain x/y
-(int16 each), source font point size (uint8, zero means the reader font), Q8
-scale (uint16), style (uint8), UTF-8 byte length (uint8, 1–12), then text bytes.
-Border boxes contain x/y (int16 each), width/height (uint16 each), four pairs of
-width/style bytes in top/right/bottom/left order, and a shaded byte. Styles are
-none/solid/double/dotted/dashed (0–4), and border widths are capped at 8 pixels.
+The existing 32-bit hyphenation identity also includes the Focus Reading
+layout identity when enabled. Older Focus Reading layouts rebuild on open, including
+suspended partial layouts. Layouts with Focus Reading disabled keep their
+existing identity.
 
-CSS cache revision `22` grows the fixed style payload from 80 to 92 bytes:
-whitespace byte after the four existing border masks, eight border width/style
-bytes, then shaded/float-left/initial-letter bytes, followed by the existing
-uint32 defined flags. New flag bits 25–28 identify whitespace, shading, float
-and initial-letter declarations. Context-rule records retain the two-string
-format; the first string is the ancestor chain (`@` means no constraint), and
-the second is the subject compound, optionally ending in `::first-letter`.
+### Version 121
 
-### Version 86
+Compact tables can carry optional content-proportional column geometry. A
+table cell's two-byte geometry packs its colspan into bits 0–3, header flag
+into bit 4 and its right edge relative to the table in pixels into bits 5–15.
+A zero edge retains the default grid geometry. This replaces the former separate
+header/span bytes without increasing the serialized cell size. Complete layouts
+use version 121 and partial layouts use `0xEA`; reading progress is unchanged.
 
-Complete sections use byte `86` and suspended partials use `0xC7`. A little-endian
-`u32` hyphenation identity follows `hyphenationEnabled` in the header. It is zero
-when disabled or unavailable, one for built-in English, and a fingerprint of the
-external pack's language, prefix/suffix rules, root offset, size and payload CRC
-otherwise. Storage offsets are excluded. A mismatch rebuilds the section,
-including suspended incremental builds; older full and partial versions rebuild.
+### Version 120
 
-### Version 85
+Native EPUB `<pre>` blocks preserve the book's spaces and hard line breaks.
+Complete sections use version 120 and suspended sections use `0xE9`; the
+page and reading-progress payloads are unchanged.
 
-Long paragraphs apply initial CSS margin/padding on their first emitted line,
-including incremental flushes. Text fragment bounds are checked on each append.
-Both branch-specific version 85 formats are invalidated to rebuild complete and
-suspended layouts with the combined header and paragraph-spacing rules.
+Complete and suspended sections can carry an optional 28-byte `SHR1` trailer
+after the visible/reference text lookup tables and any partial-build watermark.
+It records whether an equipped SD font fell back while shaping, up to two
+face/script identities, and the relevant heap/flash retry conditions. A missing
+or torn stamp does not invalidate the cached pages. A corrected layout is only
+promoted from a temporary file after the failed face/script combinations shape
+successfully. Earlier layouts are only retried automatically when the requested
+cached page contains raw Indic text that the selected SD font can now shape.
 
-### Version 84
+### Version 119
 
-Explicit CSS border suppression on `<hr>` removes the generated rule from page
-layout. The section payload is unchanged; complete files use byte `84` and
-suspended partials use `0xC5`. Older full and partial caches rebuild automatically.
+Complete sections use version 119 and partial sections use `0xE8`. Block-styled spans can affect pagination. In the optional per-word font-size byte, bits 0–5 store the point size, bit 6 marks a black background on the preceding space, and bit 7 hides the glyphs while retaining their layout width.
 
-CSS cache revision `21` appends four edge masks after `listStyleType`: suppressed
-styles, zero widths, defined styles, and defined widths (one byte each, with bits
-0-3 for top/right/bottom/left). Defined-property bit 24 marks border state. The
-fixed style payload grows from 76 to 80 bytes. Older CSS caches rebuild.
+### Version 118 (2.0.0 release)
+
+The release branch uses version 118 and partial version `0xE7` for the same span layout and paint changes. Version 119 also includes the display forms introduced on development in version 117.
+
+### Version 117
+
+EPUB layout stores each shaped word beside its logical UTF-8 text in the existing line arena. The source-range flags byte uses bit 0 for source ranges and bit 1 for display forms. In a line with display forms, each word slot holds the NUL-terminated logical text and optionally a second NUL-terminated display string. Word offsets delimit each slot. Selection and search continue to use the logical text. Complete sections use version 117 and suspended sections use `0xE6`.
+
+### Version 116
+
+Blockquotes receive a default horizontal inset where publisher margins are absent or ignored. Complete and suspended sections rebuild so existing books use the new layout. Complete sections use version 116 and suspended sections use `0xE5`. The binary layout matches version 115.
+
+### Version 115
+
+Ruled prose centers the regular ascender-to-baseline band between rules. The binary layout matches version 114. Complete sections use version 115 and suspended sections use `0xE4`.
+
+### Version 114
+
+Ruled prose sits one pixel lower. Capital-only rows center their visible ink. A row can grow one pixel to retain clearance. The binary layout matches version 113. Complete sections use version 114 and suspended sections use `0xE3`.
+
+### Version 113
+
+Ruled prose uses a common font baseline. The binary layout matches version 112. Complete sections use version 113 and suspended sections use `0xE2`.
+
+### Version 112
+
+Each text block stores a signed 16-bit text offset after its row height so selections and rules share the centered layout. A boolean after Guide Dots records whether the page layout reserves space for ruled lines.
+Changing between Off and a shade rebuilds the section. All three shades share one layout.
+Complete sections use version 112 and suspended sections use `0xE1`.
+
+### Version 111
+
+Smaller publisher body-font declarations no longer shrink prose below the
+reader-selected size. Complete section caches use `111`; suspended partial
+caches use `0xE0`. Both previous layouts rebuild automatically, without deleting
+reading progress or requiring a manual cache reset. CSS rule-cache data is unchanged.
+
+### Version 110
+
+Image-backed `<hr>` elements retain a visible fallback line when publisher CSS
+hides their borders. Complete section caches use byte `110`; suspended partial
+caches use `0xDF`. Earlier layouts rebuild automatically. CSS rule cache revision
+`22` adds one background-image-presence byte after `initialLetter` and defined
+bit 30, making the style payload 97 bytes. Image URLs and pixels are not cached;
+the existing centered rule is used instead of decoding CSS background images.
+
+### Version 109
+
+Complete caches use `109` and suspended partial caches use `0xDE`. Both rebuild
+automatically to restore drop caps marked only by an oversized opening span,
+including initials inside nested bold or font-family spans. The binary payload
+and saved reading progress are unchanged.
+
+### Version 108
+
+Complete caches use `108` and suspended partial caches use `0xDD`. Both rebuild
+automatically because runtime TrueType/OpenType advances no longer round up
+before the final pixel snap, which can change line breaks and word positions.
+The scalable-font adapter revision advances to `10` so built-in and SD outline
+font identities also reflect the changed metrics. Kerning, bitmap fonts and
+`.cpfont` metrics are unchanged. The binary payload, book metadata and saved
+reading progress are preserved.
+
+### Version 107
+
+Complete caches use `107` and suspended partial caches use `0xDC`. Both rebuild
+to apply publisher spacing and subtitle alignment in chapter heading groups.
+The binary payload is unchanged.
+
+### Version 106
+
+The post-RC development cache revisions are retained when merging the release
+branch, so the first 2.0.0 RC's `84` / `0xC5` caches cannot bypass the newer
+layout fixes below. CSS rules use the release-normalized revision `21`.
+
+Complete caches use `106`; suspended partial caches use `0xDB`. Each TextBlock
+header adds `u8 sourceRangesPresent` after `wordSizesPresent`, before
+`characterSpacing`. When present, the existing arena starts with one pair of
+`u32 sourceStart, sourceEnd` per word, before its 16-bit arrays. Equal endpoints
+represent synthetic text; both `UINT32_MAX` represent unavailable coordinates.
+Old complete and partial caches rebuild automatically to supply stable clipping
+anchors; saved clippings live separately and are retained.
+
+### Version 105
+
+Complete caches use `105`; suspended partial caches use `0xDA`. CSS rules now
+remain active below 48 KiB free heap. Both cache types rebuild automatically
+so layouts previously cached without styles are corrected. The binary payload
+is unchanged and reading progress is preserved.
+
+### Version 104
+
+Complete caches use `104`; suspended partial caches use `0xD9`. Chapter-wrapper
+closing spacing now stays above the first body paragraph instead of leaking
+below it. Both cache types rebuild automatically; the binary payload is
+unchanged and reading progress is preserved.
+
+### Version 84 (2.0.0)
+
+The release normalizes development versions 84–103 to `84` for complete
+caches and `0xC5` for suspended partial caches, exactly one step after
+v1.6.1's `83` / `0xC4`. CSS rules similarly advance from `20` to `21`.
+Both section types and CSS rules rebuild automatically; book metadata,
+saved reading positions, bookmarks and reading history are preserved.
+
+The new layout includes external hyphenation identity, character spacing,
+bitmap heading sizes, publisher decorations and fonts, fieldsets, GIF images,
+ornament alignment, corrected paragraph boundaries and SD-font advances.
+Hyphen/dash wrapping and words below drop caps also use the corrected layout.
+Unicode spaces retain font-relative blank advances in normal and scaled text,
+so cached word positions and line wraps match rendering.
+
+After the render-mode byte, the section header adds `u8 publisherFonts`,
+`u32 publisherFontSignature` (face manifest identity), `u32 publisherFontFaces`
+(requested face bitmask), `u32 publisherFaceSignature` (loaded face fingerprints
+and fallback results), and `u32 publisherLoadedFaces` (admitted faces).
+Reopening prioritizes previously loaded faces and rejects layouts whose face
+availability or fingerprints changed. Signed `characterSpacing` (-5..5)
+follows `wordSpacing` in the layout identity and text blocks.
+
+TextBlock adds `wordSizesPresent` and `initialLetterBytes` bytes before
+`textBytes`. Its arena optionally stores one point-size byte per word after
+the whitespace bitset, before UTF-8 text; zero uses the block font. The initial
+letter prefix (0–12 bytes) remains in the first logical word for lookups and
+clippings, while ordinary text rendering skips it. After the packed arena,
+a boolean byte enables one `u32` CSS family hash per word before the ruby count.
+A zero family keeps the reader font.
+
+Page tags `5` and `6` represent drop caps and border boxes. Drop caps contain
+x/y (`int16` each), source point size (`u8`), Q8 scale (`u16`), style (`u8`),
+family hash (`u32`), UTF-8 length (`u8`, 1–12), then text. Border boxes contain
+x/y (`int16`), width/height (`u16`), four width/style pairs in top/right/bottom/left
+order, and a shaded byte. Styles are none/solid/double/dotted/dashed (0–4);
+border widths are capped at 8 pixels.
+
+After the visible-text offset table, sections store normalized reference-text
+page offsets (`u32[pageCount]`) and total normalized text length (`u32`, zero
+while partial). The partial parse-watermark trailer follows. These coordinates
+support stable-page reading pace without depending on provisional page counts.
+
+CSS revision `21` uses a 96-byte style payload, including border masks and
+width/style pairs, preserved whitespace, shading, float/initial-letter flags,
+and a four-byte family hash. Defined bits 24–29 mark these added properties.
+After descendant rules, an eight-bit face count (maximum 32) precedes faces
+with a `u32` family hash, style flags (bold/italic), `u8` path length, and UTF-8
+path relative to the EPUB root. A final `u32` points to the face count.
+Validation checks this tail, including empty manifests; rules and font metadata
+share atomic replacement.
 
 ### Version 83
 
@@ -1004,7 +1667,11 @@ geometry, oversized-word wrapping, inline-image margins, and ruby continuation
 layout. Full and suspended section caches rebuild together; complete files use
 version byte `61`, and suspended partials use sentinel byte `0xF8`.
 
-Each file in `sections/*.bin` stores one laid-out spine section. The header is
+Chapter layouts live in `layout/<bucket>/<spine>[suffix].bin`. Extracted chapter
+HTML lives in `content/<bucket>/<spine>.html`. The bucket number is the spine
+index divided by 32, rounded down. Layout invalidation preserves the HTML.
+Older flat `sections/` and `html/` caches rebuild on demand and are removed
+when the book cache is cleared. The section header is
 also the cache-busting key: if any layout-affecting setting differs from the
 current reader settings, the section is discarded and rebuilt.
 
@@ -1198,7 +1865,7 @@ struct PageHorizontalRule {
 };
 
 struct TableFragmentCell {
-    bool isHeader;
+    u16 geometry; // bits 0..3 colspan, bit 4 header, bits 5..15 right edge
     u8 lineCount;
     TextBlock lines[lineCount];
 };
@@ -1379,7 +2046,7 @@ copy the next control+1 bytes; 129–255 repeat the next byte 257-control times;
 128 is rejected. Raw DEFLATE must terminate exactly, with no extra input/output.
 Python uses zlib level 8 and `wbits=-15`; the browser uses PackBits/RAW.
 
-The reader reuses a fallibly allocated session workspace (5928 bytes on the
+The reader reuses a fallibly allocated session workspace (6472 bytes on the
 64-bit host; firmware size is compile-time limited below 6500), verifies all
 lengths/CRCs and resizes rows into `img_*.pxc.optimizer.tmp`. It checks size and
 syncs/closes before publishing. On filesystems that cannot rename over an existing
@@ -1449,7 +2116,7 @@ limits and lifecycle.
 
 ## `/.crosspoint/font-catalog.bin`
 
-### Versions 1–3
+### Versions 1–4
 
 Disposable font metadata cache, shared by reader, settings and web font controls.
 The 24-byte little-endian header contains magic `0x46434931`, version, a 64-bit
@@ -1481,11 +2148,14 @@ including failed dedicated font uploads; USB Drive invalidates before handing
 the card to the host. Manage Fonts performs a full rescan; alternatively remove
 this cache to force reinspection after external same-length font changes.
 
-EPUB layout cache versions and identities are unchanged by this catalog.
+The reader's font identity includes the selected faces and their styles, so a
+change in the selected faces invalidates the affected EPUB layout cache.
 
-Version 2 rescans static TrueType-outline `.ttf` and `.otf` files. Version 3
-rescans again so OpenType CFF faces rejected by earlier firmware enter the
-catalog without requiring a manual font refresh. The binary layout is unchanged.
+Version 2 (2.0.0) normalizes development versions 2–3 into one release bump.
+It rescans static `.ttf` and `.otf` files, including OpenType CFF faces rejected
+by earlier firmware, without a manual font refresh. Version 4 rebuilds catalogs on
+scalable-font builds to apply filename style selection. Bitmap-only builds stay
+on version 2. The binary layout is unchanged.
 
 ### Daily reading counters (v2)
 
@@ -1493,13 +2163,13 @@ Device-local counters live in `/.crosspoint/daily_reading/YYYY-MM.a.bin` and
 `YYYY-MM.b.bin`. Each month uses at most two 264-byte snapshots, regardless of
 how many days were read (dates support 2000–2099). All integers are little-endian:
 
-| Offset | Size | Meaning |
-| --- | --- | --- |
-| 0 | 4 | Version 2, ASCII `D`, ASCII `R`, reserved zero |
-| 4 | 4 | Month's first day index since 2000-01-01 |
-| 8 | 4 | Generation, incremented for each snapshot (wrap-safe comparison) |
-| 12 | 248 | 31 pairs of uint32 cumulative seconds and acknowledged seconds |
-| 260 | 4 | FNV-1a checksum of bytes 0–259, initial hash 2166136261 |
+| Offset | Size | Meaning                                                          |
+| ------ | ---- | ---------------------------------------------------------------- |
+| 0      | 4    | Version 2, ASCII `D`, ASCII `R`, reserved zero                   |
+| 4      | 4    | Month's first day index since 2000-01-01                         |
+| 8      | 4    | Generation, incremented for each snapshot (wrap-safe comparison) |
+| 12     | 248  | 31 pairs of uint32 cumulative seconds and acknowledged seconds   |
+| 260    | 4    | FNV-1a checksum of bytes 0–259, initial hash 2166136261          |
 
 Records after the month's last day must be zero. Acknowledged seconds must not
 exceed cumulative seconds. Saves overwrite the older/invalid slot, sync and close
@@ -1557,9 +2227,10 @@ UTC after NTP; this does not add background NTP or correct deep-sleep clock drif
 No historical duration is inferred from global totals, buckets, or history bits.
 
 RAM is bounded: two day counters plus at most nine seconds of pending short-session
-intervals per reader. Saves are debounced to 60 accepted seconds, and flushed at
-existing global-stat save/exit boundaries and before sync. A sudden power loss can
-lose uncheckpointed accepted seconds (normally under 60), plus the current page
+intervals per reader. Saves are debounced to 300 accepted seconds (five minutes),
+with periodic checkpoints waiting for one second of quiet reader input/rendering.
+Explicit global-stat saves, reader exits and sync still flush immediately. A sudden power loss can
+lose uncheckpointed accepted seconds (normally under 300, but longer while paging), plus the current page
 interval that has not yet been accepted. Normal sleep commits through reader exit.
 Daily counters survive book/global-total resets and book moves/merges; they are
 monotonic device history for sync, independent of those resettable totals. Deleting
@@ -1572,6 +2243,10 @@ buffer; it marks that counter uploaded only after `accepted_daily: 1`. Old serve
 can still accept aggregate stats, but cannot silently discard daily history and
 acknowledge it. Failed requests remain eligible for retry, including recovered
 `.tmp`/`.bak` records. Nearby-device snapshots are never uploaded as local history.
+The global `history_b64` bitmap carries read-day flags only: it must not replace
+existing page estimates or measured daily time on the server. A missing `daily`
+field means no daily measurements in that request, not zero time for its flagged
+dates. Old aggregate totals cannot recover unknown historical daily durations.
 
 ## Internal language cache (v1)
 
@@ -1608,19 +2283,16 @@ publication and is restored before settings are loaded or saved.
 
 ### SD-backed cache on PSRAM devices
 
-When `spiffs` is missing or fails the language storage size check, PSRAM-equipped
-devices use `/.crosspoint/asset-cache.bin` instead. Its fixed size is `0x360000`;
-the same language slots occupy its last 128 KiB and the same hyphenation banks
-occupy the preceding bytes. This is a new backing store, not a format-version
-change. Compatible flash layouts keep their original backend; flash I/O failures
-do not silently select SD. No partition-table or application-slot writes occur.
+On PSRAM devices with a missing or undersized `spiffs` partition, including the
+stock Picco layout, CrossInk uses `/.crosspoint/asset-cache.bin`. The image is
+`0x360000` bytes. The two UI language slots occupy its last 128 KiB. Two
+equal-sized hyphenation banks occupy the preceding bytes.
 
-Read-only startup treats an absent image as erased storage. Explicit installation
-creates and fills the image with `0xff`. Writes sync and close before returning,
-so the existing checksum and commit-last protocols still apply. A truncated
-image is rejected rather than overwritten. An incomplete initial creation can
-be removed and the packs reinstalled; SD filesystem durability still depends on
-the card. The cache holds installed resources, not book progress or settings.
+Until the SD image exists, startup reads existing slots and banks from compatible
+flash and treats unused space as erased. The first pack change copies these
+regions into a temporary SD image, fills the extra space with `0xff`, then
+syncs, closes and renames the image. An interrupted copy can be retried from
+flash. Flash I/O errors and truncated SD images fail validation.
 
 Startup validation and mapping share a scoped read-only SD handle per consumer.
 Consecutive chunks read at the current file position without seeking; bank/slot
@@ -1636,7 +2308,7 @@ allocation failure leaves the built-in language/patterns available.
 
 ## SD hyphenation packs and flash banks
 
-SD path: `/.crosspoint/hyphenation/hyph-<code>.cphyph`. The upstream CPHY v1
+SD path: `/.crossink/hyphenation/hyph-<code>.cphyph`. The upstream CPHY v1
 header is 24 bytes, with all multibyte integers little-endian:
 
 - 0: magic `CPHY` (4 bytes)
@@ -1675,6 +2347,25 @@ are rejected. Boot selects the highest fully valid generation. Generations do
 not wrap; exhausting u32 rejects a further update. A successful update requires
 a restart before another operation or activation of its new mapping.
 
+Local-only packs use an optional 256-byte header at bank offset 256. It shares
+the entry format, generation, and CRC rules of the first header, but uses
+`CIHX` version 1 and has zero at offset 24. Its entries begin immediately after
+the ordinary payloads, and both headers together describe at most ten packs.
+The legacy `CIHP` header describes only the ordinary prefix. Installing either
+kind writes and verifies all payloads before programming the original `CIHP`
+commit marker. If the optional header or its data fails validation, only the
+legacy prefix is exposed. Older firmware can still read the prefix; rewriting
+the bank with older firmware drops the extension without deleting its SD sources.
+
+## OPDS server filenames
+
+Each server in `/.crosspoint/opds.json` stores `filenameFormat` (`author_title` or
+`title_author`) and `useServerFilename` (boolean, default `false`). When enabled,
+a safe server filename takes precedence; otherwise the selected format is used.
+Legacy `filenameFormat: "server_filename"` loads as `author_title` with the toggle
+on. Missing fields in web API updates preserve existing values. No EPUB cache or
+binary settings version change is required.
+
 ## OPDS server download folders
 
 `/.crosspoint/opds.json` stores an optional `downloadFolder` string on each entry in `servers`. Missing or empty means inherit the global `opdsDownloadFolder` setting; `/` explicitly selects SD root. Other values are normalized absolute SD folder paths (at most 63 UTF-8 bytes). Existing files need no migration. No EPUB cache or settings binary format change is required.
@@ -1688,3 +2379,294 @@ a restart before another operation or activation of its new mapping.
 Section cache version 96 (partial version `0xD1`) adds breakable, space-free token boundaries after visible hyphens and dashes. Both complete and suspended caches from earlier versions rebuild automatically.
 
 Section cache version 97 (partial version `0xD2`) prevents justification from stretching boundaries inside hyphenated words. Complete and suspended layouts from earlier versions rebuild automatically; the binary payload is unchanged.
+
+## Reading session outbox
+
+New measured sessions supplement the existing book/global counters and daily
+history; no existing stats file or EPUB cache format changes. Each tracking
+session keeps a random 128-bit ID and cumulative active seconds, checkpointed
+after another 300 accepted reading seconds (five minutes) and on normal reader
+exit or tracking disable. Periodic writes wait until reader input/rendering have been quiet for
+one second; explicit saves bypass that delay. Matching previews of the existing book/global counters are saved without
+consuming the live session, including temporary overlays and restart handoffs. A checkpoint excludes idle page intervals using the existing timer.
+Intervals with an unavailable/corrected clock remain in the existing counters
+but do not produce fabricated dated sessions. The outbox is independent of book
+cache cleanup and follows the configured KOReader document identity at capture.
+
+`/.crosspoint/reading_sessions/<32-lowercase-hex-id>.bin` uses SyncFiles atomic
+writes, CRC validation, and `.tmp`/`.bak` recovery. Fields are written separately
+in the firmware's little-endian integer representation, without struct padding:
+
+| Field                                     | Bytes |
+| ----------------------------------------- | ----: |
+| Format version (1 or 2)                   |     1 |
+| Session ID, ASCII hex without terminator  |    32 |
+| Document ID, ASCII hex without terminator |    32 |
+| UTC start timestamp, seconds             |     8 |
+| UTC end timestamp, seconds               |     8 |
+| Cumulative active reading seconds         |     4 |
+| Signed UTC offset, minutes                |     2 |
+| Start progress, signed permille (v2 only) |     2 |
+| End progress, signed permille (v2 only)   |     2 |
+| CRC32 over preceding bytes                |     4 |
+
+Version 2 stores the displayed book progress of the first and last accepted reading intervals.
+Values range from 0 to 1000 (100%), or -1 when unavailable. The end may precede the start
+when reading backwards. A jump alone contributes no reading time. Version 1 has no endpoints.
+Session uploads include `start_progress_permille` and `end_progress_permille` as integers or JSON null.
+Older servers may acknowledge the session without storing its positions.
+
+Session IDs remain unchanged as checkpoints grow and across upload retries.
+Uploads use the existing stats credentials and privacy switches. Manual stats sync
+drains the outbox. Sync on Sleep processes a bounded batch. A specific
+`accepted_session_ids` acknowledgment is
+required before deleting the local file and its recovery copies. An older server
+without `/api/v1/stats/sessions` leaves the outbox intact and does not invalidate
+support for the older stats endpoints. Corrupt/unreadable records and failed
+uploads are retained. Reading fragments under ten seconds are not exported,
+matching the current BookOrbit minimum; existing counters keep their own rules.
+
+This adds future session detail only. Old totals, daily time, and streak history
+are retained without guessing historical sessions. Clock/offset changes and gaps between accepted active intervals start a
+new session identity, so a paused reader does not spread reading time across
+unread hours or dates. Future-dated records are retained after clock correction
+while other valid sessions continue to upload. Device display continues to use the existing counters;
+imported aggregate stats never enter this local measured-session outbox.
+
+Automatic BookOrbit export requires a resolved book match. EPUB progress normally
+supplies the matching metadata. XTC's stats-only protocol currently supplies no
+title/author, so its sessions require an existing or manually established match
+to the corresponding EPUB in BookOrbit.
+
+## Protected EPUB `<book>.key`
+
+Version 2 stores `FIBK` (4 bytes), version `2` (1 byte), content-key length
+(1 byte: 16 or 32), expiry (8-byte little-endian UTC epoch seconds; zero means
+no expiry), random IV (12 bytes), wrapped content key (16 or 32 bytes), and
+AES-GCM tag (16 bytes). The complete 14-byte header is authenticated as additional
+data. The wrapping key is SHA-256 of `book-key:` followed by the 32-byte internal
+NVS device secret. The file is 58 or 74 bytes; unexpected lengths are rejected.
+Version 1 remains readable and has a 13-byte header without the key-length byte,
+with a fixed 16-byte content key.
+
+Writes use `.tmp` staging and `.old` recovery. The device secret is not stored on
+the SD card. Existing EPUB cache formats are unchanged; those caches may contain
+decoded content and are usable by the reader only after its book-open access check.
+
+## Optional battery diagnostic log (CSV v3)
+
+Turn on **Settings > System > Advanced > Battery Logging** to append one row
+on wake and sleep to `battery_log.csv` at the root of the SD card. It is off by
+default. Turning it off stops new samples and keeps the existing file.
+Picco also appends a `charge_complete` row when a USB poll first observes charger
+completion. It checks once a minute while awake and every 30 seconds when entering
+USB sleep from an awake session. Cable-only boots that return straight to sleep
+don't load the setting or record a sample. A confirmed return to
+charging or a disconnect allows a later completion to be logged again. On the
+sleep screen, this row’s `display_soc` is the last percentage the overlay
+successfully painted. While awake it comes from the status bar in the last
+completed foreground render. The field is empty when that source has no
+numeric battery readout.
+The v3 header is:
+
+```text
+timestamp,uptime_ms,soc,mv,charging,event,version,git_sha,git_dirty,device,wake_route,display_soc,usb,charge_done,charger_status,estimate_state,settle_ms,sample_age_ms,resumed
+```
+
+`soc` is a fresh backend estimate; `display_soc` is the most recent displayed
+estimate and may be empty before the first UI sample. Picco `mv` is the median
+of three immediate ADC conversions. `usb` and `charge_done` report charger
+observations, and `charger_status` is its raw status register in decimal.
+`estimate_state` is 0 unknown, 1 battery, 2 charging, 3 external idle, or 4 full.
+The percentage is an estimate: 100% can appear while the charger is topping
+off. Only `charge_done=1` / `estimate_state=4` indicates observed charger completion.
+`settle_ms` is the remaining transition settling interval. `sample_age_ms` is
+the age of the UI sample, including sleep on Picco; `resumed` marks successful
+restoration of its estimator from RTC memory. Unsupported/failed readings are
+empty, not zero. Logging does not advance or force-refresh the UI estimate.
+
+Existing v1/v2 files are preserved as `/battery_log_v1.csv` or
+`/battery_log_v2.csv`, adding a numbered suffix if needed. Unknown headers are
+left untouched. Appending stops at the existing 128 KiB cap. RTC estimate state
+is versioned and validated in retained RAM; it adds no SD/NVS file format.
+
+### Temporary bulk-sync preparation
+
+`/.crosspoint/sync-prepared/` holds disposable version-1 records for one explicit Sync Books/Folder run. It is cleared before preparation and when the activity finishes. A path-CRC filename is checked against the full stored book path. Each record uses the SyncFiles trailing CRC, starts with a version byte and path string16, then the saved spine/page/page-count (u16), visible offset (u32), offset-present byte, document/XPath strings16, percentage (float), device string16, and optional metadata. Metadata has a presence byte, filename/title/authors/ISBN/ASIN/series strings16, and optional series index (presence byte plus float). Reading validates the saved-position fields against current progress; these files never replace pending flags or acknowledge an upload.
+
+Clipping uploads use `/.crosspoint/clipping-sync/upload.tmp` as a disposable JSON body. It is fully written and closed before TLS, read in bounded chunks, and removed on every exit. Existing persistent progress and clipping formats are unchanged.
+
+## Sync diagnostic logs
+
+`/.crossink/sync.log` on the SD card records foreground sync request outcomes. Each line contains Unix UTC seconds, uptime in milliseconds, the HTTP method, a redacted API route, the HTTP status (0 before a response; negative for transport errors), and a fixed outcome label. UTC may be unset before the reader synchronizes its clock; uptime still orders the events within that boot. Credentials, server addresses, request/response bodies, book names, document IDs, and reading content are excluded.
+
+The current log rotates before exceeding 64 KiB to `/.crossink/sync.previous.log`, replacing the older backup. Both files can be copied from the card, or downloaded in the File Transfer web portal after enabling Show Hidden Files and opening `.crossink`. There is no cache format change or cache reset requirement. A missing/full/read-only SD card can prevent logging; this does not change the sync result.
+
+## Device screen calibration (NVS)
+
+Namespace `screen-cal`, key `bounds`, stored on the device rather than SD.
+Version 2 is ten bytes: `S`, `C`, version (`2`), four portrait edge insets
+(top/right/bottom/left, 0–32 pixels), top and bottom portrait corner clearances
+(0–96 pixels each), then XOR of the preceding nine bytes. Corner clearances
+set horizontal bounds for status bars and headers; they do not move the bars
+vertically or shrink the reading viewport. They rotate with the physical corners.
+Save writes all six values together; Reset and Cancel only affect the working
+copy until Save. Eight-byte version 1 records retain their four edges and inherit
+the device's default corner clearances; the next saved adjustment writes version 2.
+Older firmware does not understand version 2 and falls back to its defaults.
+
+## Reading-stat backup recovery
+
+New files in `/.crossink-stats-backup/` use the global-stats payload followed by
+the existing alternating-slot trailer: little-endian `u32` sequence and IEEE
+CRC-32 of payload plus sequence. The current payload is 175 bytes (version 4),
+so a checked snapshot is 183 bytes. `<name>.bin` and `<name>.bin.bak` retain
+alternating snapshots. Keep both when copying a backup. Existing raw version
+1–4 snapshots remain readable for explicit recovery. No EPUB cache change is
+required.
+
+If neither local global-stat slot can be read, automatic saves, exports, resets
+and backups are blocked for that boot. Settings → Reading Stats → Backup Now
+offers recovery from a readable backup and displays its filename for confirmation.
+Recovery preserves the original counter ID. Existing local slots are renamed
+to `.damaged.0` through `.damaged.15` without replacing earlier archives.
+
+`global_stats_<reader>.bin.recovery` is a one-byte recovery marker (value 1).
+Any presence, including an interrupted empty marker, blocks ordinary saves. It
+is written before archiving originals and removed only after the replacement
+has been saved and read back. An interrupted recovery remains protected on the
+next boot. A confirmed restore advances the same live-reader refresh revision
+as an explicit statistics reset, so an open reader imports the recovered totals.
+
+### CSS rules cache revision 23
+
+The rule payload and offsets are unchanged from revision 22. Header flag bit 0
+still marks partial CSS. Bit 1 additionally marks a parse stopped at the fixed
+1500-rule cap (always also partial), not a memory or I/O failure. Older revisions
+rebuild once. A terminal cache is reused on book reopen only with a matching
+`css_terminal.source` sidecar: six little-endian u32 fields, magic `0x43535401`,
+CSS cache version, source size low/high words, FAT modification time, and current
+CSS source-size policy limit. Missing, truncated, unreadable, or stale identity
+forces retry. Source timestamps of zero are not trusted. As with the in-memory
+ZIP directory cache, changing bytes while preserving size and timestamp requires
+clearing the book cache. This does not add content hashing or validate unrelated
+metadata caches.
+
+The marker is removed before cache replacement and written only after a successful
+terminal cache save and unchanged source stat. Removal failure disables terminal
+publication; partial marker writes cannot authorize reuse. Existing layouts remain
+unchanged during unchanged terminal reuse or a retry that is still transiently
+partial. Source/version invalidation rebuilds CSS and refreshes layouts under the
+existing invalid-cache policy. Progress files are unaffected.
+
+### CSS rules cache revision 27
+
+A byte after text decoration stores the CSS text transformation. Older CSS and
+complete or suspended layout caches rebuild; reading progress records are unchanged.
+
+### CSS rules cache revision 26
+
+Image width and height lengths can store viewport height (`vh`, unit 5),
+viewport width (`vw`, unit 6), or an explicit automatic size (`auto`, unit 7).
+The record size is unchanged. Older CSS and chapter layout caches rebuild on
+book reopen so covers and illustrations use the corrected dimensions.
+
+### CSS rules cache revision 25
+
+The defined-property mask uses bit 31 for CSS visibility. In the background byte, bit 0 indicates black and bit 1 indicates hidden text. Older rules rebuild on reopen.
+
+### CSS rules cache revision 24
+
+Mixed-case selectors now use the same comparison when merging and matching
+rules. Revision 24 rebuilds the rules and chapter layouts on book reopen so
+cached pages pick up the corrected styling. The binary format is unchanged.
+
+## `.cpfont` shaping section
+
+A style that shapes an Indic script carries a shaping section after every
+style's bitmap data. Its absolute file offset is the style TOC's last `u32`
+(`shapingOffset`); 0 means the style has none. Readers that predate the
+section never look past the bitmaps.
+
+The section header is little-endian:
+
+| Field | Type | Meaning |
+|---|---|---|
+| magic | `char[4]` | `CPSH` |
+| version | `u16` | 2 (the layout font carries `CPpl`; firmware ignores version 1) |
+| reserved | `u16` | 0 |
+| ppem26_6 | `u32` | size the section was built for, in 26.6 pixels |
+| blobLength | `u32` | bytes of layout font that follow |
+| blobHash | `u32` | FNV-1a of the layout font; keys its flash slot and shared face |
+
+The layout font that follows is an OpenType font holding only `head`, `hhea`,
+`maxp`, `hmtx`, `cmap`, `GDEF`, `GSUB`, `GPOS`, `CPpl` and (when it fits the
+128 KB flash slot) `CPac`. Its glyph order is the one the style's glyph tokens
+(U+F0000 + glyph ID) index.
+
+On the standard C3 flash layout, the shaper can map two 128 KiB blobs from the last 384 KiB of hyphenation bank 1. The first 128 KiB region holds the directory. Bank starts and language slots retain their addresses. If an existing pack occupies the tail, the cache leaves it alone. New pack installs reserve the tail when it is free.
+
+### `CPac`: lookup filters
+
+`CPac` lets `lib/OtShaper` skip lookups and subtables that cannot match
+without computing filters on the device. A font without it (or whose counts
+do not match its lookups) has them computed on the heap instead.
+
+Every field is big-endian except the digest records:
+
+| Field | Type | Meaning |
+|---|---|---|
+| version | `u16` | 1 |
+| reserved | `u16` | 0 |
+| gsubLookups, gposLookups | `u16` each | lookups in GSUB and GPOS |
+| gsubSubtables, gposSubtables | `u32` each | subtables across those lookups |
+
+Then, for GSUB and then GPOS:
+
+1. one digest record per lookup: the glyphs any of its subtables can start at;
+2. one `u32` per lookup: the index of its first subtable record;
+3. one digest record per subtable.
+
+A digest record is HarfBuzz's set digest: three 64-bit masks (bit
+`(glyph >> shift) & 63`, shifts 4, 0 and 6), stored as little-endian `u64`s
+so the device can copy them into memory as they are.
+
+### `CPpl`: shaping plans
+
+`CPpl` holds the plans `lib/OtShaper` would otherwise build from `GSUB` and
+`GPOS` on the device (`ot::Plan`): which lookups run, in which stages, with
+which masks. The converter (`shaping_blob.py`) stores one per script and pair
+of language systems a request of up to three language tags can select;
+identical plans are stored once. Firmware without TTF support reads plans
+only from here. Every field is big-endian:
+
+| Field | Type | Meaning |
+|---|---|---|
+| version | `u16` | 1 |
+| planCount | `u16` | plan records that follow |
+
+Each plan record is 14 bytes:
+
+| Field | Type | Meaning |
+|---|---|---|
+| script | `u8` | `ot::Script` (0 Devanagari … 9 Sinhala) |
+| reserved | `u8` | 0 |
+| gsubKey, gposKey | `u32` each | the language system chosen in GSUB and GPOS: its tag, `dflt`, or 0 for the script's default |
+| offset | `u32` | from the start of `CPpl` to the plan |
+
+A plan:
+
+| Field | Type | Meaning |
+|---|---|---|
+| chosenScript | `u32` | the GSUB script tag the plan follows (`dev2`, `deva`, …) |
+| shaper | `u8` | 0 default, 1 Indic, 2 USE |
+| reserved | `u8[3]` | 0 |
+| globalMask | `u32` | mask of the features on by default |
+| masks | `u32[10]` | glyph mask bit of `rphf pref blwf abvf half pstf init isol medi fina` (0 = absent) |
+| wouldStages | `u8[5]` | GSUB stage of `rphf pref blwf pstf vatu`; 0xFF = absent |
+| reserved | `u8[3]` | 0 |
+
+Then, for GSUB and then GPOS: `stageCount` and `lookupCount` (`u16` each),
+`stageCount` stages (`u16` lookups before the stage ends, `u8` `ot::Pause`
+run after it, `u8` reserved) and `lookupCount` lookups (`u16` lookup index,
+`u8` lookup flags, `u8` reserved, `u32` mask).

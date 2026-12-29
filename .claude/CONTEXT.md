@@ -44,3 +44,9 @@ Refer to https://freeink.org/llms.txt for guidance.
 
 - POSIX TZ signs are inverted from ISO 8601 in `TimeStore::applyTimezone()`: `"UTC-1"` means UTC+1.
 - `LyraTheme::drawHeader()` does not call `BaseTheme::drawHeader()`, so header changes in the base theme must be duplicated in Lyra if needed.
+- Since CrossInk 2.1.0 the ESP toolchain refuses project paths containing a space. Build firmware from a mirror of the
+  tree in a path without spaces; simulator and native tests are not affected.
+- `No module named 'SCons.Tool.FortranCommon'` in a firmware build means `~/.platformio/penv` holds a different pioarduino
+  core than the `pio` that started the build, so SCons is swapped halfway. Pin both to 6.1.19 as
+  `.github/actions/setup-platformio/action.yml` does; a separate `PLATFORMIO_CORE_DIR` avoids touching the global one.
+- Run one PlatformIO build at a time per `PLATFORMIO_CORE_DIR`; concurrent builds replace each other's packages.

@@ -1,4 +1,5 @@
 #include <ZipFile.h>
+#include <esp_heap_caps.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -89,7 +90,7 @@ std::vector<TestEntry> makeEntries() {
     TestEntry entry;
     entry.name = "OEBPS/Text/chapter-" + std::to_string(i) + ".xhtml";
     entry.data = std::string(static_cast<size_t>(i % 37 + 1), static_cast<char>('a' + i % 26));
-    // Vary trailing field sizes so entries straddle the cursor's 1 KiB chunks.
+    // Vary trailing field sizes so entries straddle the cursor's chunks.
     entry.extraLen = static_cast<uint16_t>((i * 7) % 61);
     entry.commentLen = static_cast<uint16_t>(i % 5 == 0 ? 900 + i % 300 : 0);
     entry.crc = 0x10000000u + static_cast<uint32_t>(i);
@@ -102,7 +103,9 @@ std::vector<TestEntry> makeEntries() {
 
 struct CountingOutput : Print {
   std::string bytes;
+  size_t limit = SIZE_MAX;
   size_t write(uint8_t value) override {
+    if (bytes.size() == limit) return 0;
     bytes.push_back(static_cast<char>(value));
     return 1;
   }
@@ -111,6 +114,7 @@ struct CountingOutput : Print {
 class ZipCentralDirectory : public testing::Test {
  protected:
   void SetUp() override {
+    fakeheap::reset(true);
     Storage.reset();
     entries = makeEntries();
     Storage.put(path, buildZip(entries));
@@ -282,4 +286,141 @@ TEST_F(ZipCentralDirectory, IdentityLookupDistinguishesAbsentFromUnreadable) {
   EXPECT_EQ(ZipFile(path).fillEntryIdentities(&target, 1, &identity, 1), 1);
   EXPECT_TRUE(identity.found);
   EXPECT_EQ(identity.crc32, 123u);
+}
+
+TEST_F(ZipCentralDirectory, RetainedDirectoryAvoidsFurtherSdReadsAndChecksExactNames) {
+  ZipDirectoryCache cache;
+  size_t size = 0;
+  ASSERT_TRUE(ZipFile(path, &cache).getInflatedFileSize(entries[0].name.c_str(), &size));
+  ASSERT_NE(cache.bytes.get(), nullptr);
+  const auto reads = Storage.readCalls(path);
+  for (const auto& entry : entries) {
+    ASSERT_TRUE(ZipFile(path, &cache).getInflatedFileSize(entry.name.c_str(), &size));
+    EXPECT_EQ(size, entry.data.size());
+  }
+  EXPECT_FALSE(ZipFile(path, &cache).getInflatedFileSize("OEBPS/Text/chapter-600.xhtml", &size));
+  EXPECT_EQ(Storage.readCalls(path), reads);
+}
+
+TEST_F(ZipCentralDirectory, ReplacementInvalidatesEvenWhenFileSizeIsUnchanged) {
+  ZipDirectoryCache cache;
+  size_t size = 0;
+  ASSERT_TRUE(ZipFile(path, &cache).getInflatedFileSize(entries[0].name.c_str(), &size));
+  const auto oldName = entries[0].name;
+  entries[0].name[0] = 'X';
+  const auto originalSize = Storage.bytes(path).size();
+  Storage.put(path, buildZip(entries));
+  ASSERT_EQ(Storage.bytes(path).size(), originalSize);
+  EXPECT_FALSE(ZipFile(path, &cache).getInflatedFileSize(oldName.c_str(), &size));
+  EXPECT_TRUE(ZipFile(path, &cache).getInflatedFileSize(entries[0].name.c_str(), &size));
+}
+
+TEST_F(ZipCentralDirectory, AllocationFailureAndC3FallBackToBufferedScan) {
+  for (const bool psram : {true, false}) {
+    fakeheap::reset(psram);
+    fakeheap::external.failOnAttempt = 1;
+    ZipDirectoryCache cache;
+    size_t size = 0;
+    ASSERT_TRUE(ZipFile(path, &cache).getInflatedFileSize(entries[0].name.c_str(), &size));
+    EXPECT_EQ(cache.bytes.get(), nullptr);
+    EXPECT_EQ(size, entries[0].data.size());
+  }
+}
+
+TEST_F(ZipCentralDirectory, InvalidLastEntryNeverInstallsPartialCache) {
+  auto zip = buildZip(entries);
+  const size_t end = zip.size() - 22;
+  zip[end + 10]++;  // EOCD claims one more entry than the complete directory.
+  Storage.put(path, std::move(zip));
+  ZipDirectoryCache cache;
+  size_t size = 0;
+  ZipFile(path, &cache).getInflatedFileSize(entries[0].name.c_str(), &size);
+  EXPECT_EQ(cache.bytes.get(), nullptr);
+}
+
+TEST_F(ZipCentralDirectory, ColdIndexReusesArchiveAndFirstMemberOnC3AndPsram) {
+  // Metadata and NAV are far apart in the archive, with a duplicate OPF
+  // after NAV that must not be returned by a cursor-relative search.
+  const TestEntry container{"META-INF/container.xml", "container", 0, 0, 1};
+  const TestEntry opf{"OEBPS/book.opf", "first OPF", 0, 0, 2};
+  const TestEntry nav{"OEBPS/nav.xhtml", "navigation", 0, 0, 3};
+  entries.insert(entries.begin(), container);
+  entries.insert(entries.begin() + 10, opf);
+  entries.insert(entries.end() - 2, nav);
+  entries.push_back({opf.name, "wrong duplicate OPF", 0, 0, 4});
+  const auto archive = buildZip(entries);
+
+  for (bool psram : {false, true}) {
+    SCOPED_TRACE(psram);
+    fakeheap::reset(psram);
+    const std::string legacyPath = "legacy.epub";
+    const std::string sharedPath = "shared.epub";
+    Storage.put(legacyPath, archive);
+    Storage.put(sharedPath, archive);
+    ZipDirectoryCache legacyCache;
+    ZipDirectoryCache sharedCache;
+    ZipFile shared(sharedPath, &sharedCache);
+    ASSERT_TRUE(shared.open());
+
+    for (const TestEntry* expected : {&container, &nav, &opf}) {
+      size_t legacySize = 0;
+      CountingOutput legacy;
+      ASSERT_TRUE(ZipFile(legacyPath, &legacyCache).getInflatedFileSize(expected->name.c_str(), &legacySize));
+      ASSERT_TRUE(ZipFile(legacyPath, &legacyCache).readFileToStream(expected->name.c_str(), legacy, 8));
+      ASSERT_EQ(legacy.bytes, expected->data);
+
+      ZipFile::FileStatSlim member{};
+      ASSERT_TRUE(shared.findFirstOpenMember(expected->name.c_str(), member));
+      EXPECT_EQ(member.uncompressedSize, legacySize);
+      CountingOutput output;
+      ASSERT_TRUE(shared.readOpenMemberToStream(expected->name.c_str(), member, output, 8));
+      EXPECT_EQ(output.bytes, legacy.bytes);
+      EXPECT_TRUE(shared.isOpen());
+    }
+
+    EXPECT_EQ(Storage.openCalls(legacyPath), 6u);
+    EXPECT_EQ(Storage.openCalls(sharedPath), 1u);
+    if (psram) {
+      // The old path already serves the directory from PSRAM; here the win
+      // measured at this seam is avoiding physical archive opens.
+      EXPECT_EQ(Storage.readCalls(sharedPath), Storage.readCalls(legacyPath));
+    } else {
+      EXPECT_LT(Storage.readCalls(sharedPath), Storage.readCalls(legacyPath));
+    }
+    EXPECT_EQ(!!sharedCache.bytes, psram);
+    ZipFile::FileStatSlim missing{};
+    EXPECT_FALSE(shared.findFirstOpenMember("absent", missing));
+    EXPECT_TRUE(shared.close());
+  }
+}
+
+TEST_F(ZipCentralDirectory, ColdIndexMemberUsesSameSinkFailureAndEarlyStopRules) {
+  const auto& expected = entries[12];
+  ZipFile zip(path);
+  ZipFile::FileStatSlim member{};
+  EXPECT_FALSE(zip.findFirstOpenMember(expected.name.c_str(), member));
+  ASSERT_TRUE(zip.open());
+  ASSERT_TRUE(zip.findFirstOpenMember(expected.name.c_str(), member));
+
+  CountingOutput fail;
+  fail.limit = 2;
+  EXPECT_FALSE(zip.readOpenMemberToStream(expected.name.c_str(), member, fail, 8));
+  EXPECT_EQ(fail.bytes, expected.data.substr(0, 2));
+  CountingOutput probe;
+  probe.limit = 2;
+  EXPECT_TRUE(zip.readOpenMemberToStream(expected.name.c_str(), member, probe, 8, true));
+  EXPECT_EQ(probe.bytes, fail.bytes);
+  ASSERT_TRUE(zip.close());
+  EXPECT_FALSE(zip.readOpenMemberToStream(expected.name.c_str(), member, probe, 8, true));
+}
+
+TEST_F(ZipCentralDirectory, DirectoryScanEndsEveryReadOnASectorBoundary) {
+  // Without PSRAM each lookup scans the directory on the card.
+  fakeheap::reset(false);
+  size_t size = 0;
+  EXPECT_FALSE(ZipFile(path).getInflatedFileSize("OEBPS/missing.xhtml", &size));
+  EXPECT_TRUE(ZipFile(path).getInflatedFileSize(entries[599].name.c_str(), &size));
+  RecordProperty("read_calls", static_cast<int>(Storage.readCalls(path)));
+  RecordProperty("split_sector_reads", static_cast<int>(Storage.splitSectorReads(path)));
+  EXPECT_EQ(Storage.splitSectorReads(path), 0u);
 }

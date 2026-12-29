@@ -7,6 +7,8 @@
 #include <HalDisplay.h>
 #include <HalStorage.h>
 #include <I18n.h>
+#include <ImageToneProfile.h>
+#include <LibraryScanPolicy.h>
 #include <Memory.h>
 #include <MemoryBudget.h>
 #include <Serialization.h>
@@ -19,12 +21,14 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../reader/BookReadingStats.h"
 #include "../reader/BookStatsActivity.h"
 #include "../reader/BookStatsTracking.h"
 #include "../reader/EpubReaderUtils.h"
+#include "BookActions.h"
 #include "BookmarkStore.h"
 #include "ClippingStore.h"
 #include "CrossPointSettings.h"
@@ -32,10 +36,10 @@
 #include "FilenameFontSystem.h"
 #include "GlobalActions.h"
 #include "MappedInputManager.h"
-#include "OpdsServerStore.h"
 #include "RecentBookProgress.h"
 #include "RecentBooksStore.h"
 #include "SavedItemsHomeActivity.h"
+#include "activities/util/ConfirmationActivity.h"
 #include "components/UITheme.h"
 #include "components/themes/dashboard/DashboardTheme.h"
 #include "components/themes/lyra/LyraCarouselTheme.h"
@@ -46,7 +50,7 @@ namespace {
 constexpr uint32_t CAROUSEL_CACHE_MAGIC = 0x43434152;  // "CCAR"
 // Cached frames contain only carousel artwork. Bump this whenever its
 // rendering changes so stale snapshots are rebuilt after OTA.
-constexpr uint16_t CAROUSEL_CACHE_VERSION = 6;
+constexpr uint16_t CAROUSEL_CACHE_VERSION = 7;
 constexpr char LEGACY_CAROUSEL_CACHE_PATH[] = "/.crosspoint/home_carousel_cache.bin";
 constexpr char CAROUSEL_CACHE_TMP_PATH[] = "/.crosspoint/home_carousel_cache.tmp";
 constexpr uint32_t CAROUSEL_FRAME_MIN_FREE_AFTER_ALLOC = 64U * 1024U;
@@ -58,7 +62,7 @@ enum class HomeMenuAction {
   BrowseFiles,
   ContinueReading,
   Library,
-  OpdsBrowser,
+  Plugins,
   ReadingStats,
   Bookmarks,
   FileTransfer,
@@ -141,11 +145,11 @@ std::string getRecentBookCachePath(const RecentBook& book) {
   return "";
 }
 
-BookReadingStats visibleRecentBookStats(const RecentBook& book, BookReadingStats stats) {
+BookReadingStats visibleRecentBookStats(const RecentBook& book, const BookReadingStats& stats) {
   const std::string cachePath = getRecentBookCachePath(book);
   if (!BookStatsTracking::isEnabled(cachePath)) {
     BookReadingStats paceOnly;
-    paceOnly.avgSecondsPerForwardPage = stats.avgSecondsPerForwardPage;
+    paceOnly.setAverageForwardPageMillis(stats.averageForwardPageMillis());
     paceOnly.paceSampleCount = stats.paceSampleCount;
     paceOnly.estimatedTimeLeftSeconds = stats.estimatedTimeLeftSeconds;
     return paceOnly;
@@ -169,8 +173,7 @@ float loadRecentBookProgress(const RecentBook& book) {
 std::string loadEpubHighlightedChapterTitle(const RecentBook& book) {
   const std::string cachePath = getRecentBookCachePath(book);
   EpubReaderUtils::Progress progress;
-  if (!EpubReaderUtils::readProgressFile("HOME", cachePath + "/progress.bin", progress) &&
-      !EpubReaderUtils::readProgressFile("HOME", cachePath + "/progress.bin.bak", progress)) {
+  if (!EpubReaderUtils::loadProgressPath(cachePath + "/progress.bin", progress, "HOME")) {
     return {};
   }
 
@@ -234,13 +237,13 @@ const char* savedItemsLabel(bool hasBookmarks, bool hasClippings) {
   return tr(STR_BOOKMARKS);
 }
 
-void appendHomeMenuItems(HomeMenuEntries& items, bool hasOpdsServers, bool hasReadingStats, bool hasBookmarks,
+void appendHomeMenuItems(HomeMenuEntries& items, bool hasPlugins, bool hasReadingStats, bool hasBookmarks,
                          bool hasClippings) {
   items.push({tr(STR_BROWSE_FILES), Folder, HomeMenuAction::BrowseFiles});
   items.push({tr(STR_LIBRARY), Library, HomeMenuAction::Library});
 
-  if (hasOpdsServers) {
-    items.push({tr(STR_OPDS_BROWSER), Opds, HomeMenuAction::OpdsBrowser});
+  if (hasPlugins) {
+    items.push({tr(STR_PLUGINS), UIIcon::Plugins, HomeMenuAction::Plugins});
   }
   if (hasReadingStats) {
     items.push({tr(STR_READING_STATS), Chart, HomeMenuAction::ReadingStats});
@@ -253,13 +256,13 @@ void appendHomeMenuItems(HomeMenuEntries& items, bool hasOpdsServers, bool hasRe
   items.push({tr(STR_SETTINGS_TITLE), Settings, HomeMenuAction::Settings});
 }
 
-HomeMenuEntries buildHomeMenuItems(bool hasOpdsServers, bool hasReadingStats, bool hasBookmarks, bool hasClippings) {
+HomeMenuEntries buildHomeMenuItems(bool hasPlugins, bool hasReadingStats, bool hasBookmarks, bool hasClippings) {
   HomeMenuEntries items;
-  appendHomeMenuItems(items, hasOpdsServers, hasReadingStats, hasBookmarks, hasClippings);
+  appendHomeMenuItems(items, hasPlugins, hasReadingStats, hasBookmarks, hasClippings);
   return items;
 }
 
-HomeMenuEntries buildMinimalMenuItems(bool hasOpdsServers, bool hasReadingStats, bool hasBookmarks, bool hasClippings) {
+HomeMenuEntries buildMinimalMenuItems(bool hasPlugins, bool hasReadingStats, bool hasBookmarks, bool hasClippings) {
   HomeMenuEntries items;
   if (SETTINGS.isLibraryFileBrowserSwapped()) {
     items.push({tr(STR_BROWSE_FILES), Folder, HomeMenuAction::BrowseFiles});
@@ -267,8 +270,8 @@ HomeMenuEntries buildMinimalMenuItems(bool hasOpdsServers, bool hasReadingStats,
     items.push({tr(STR_LIBRARY), Library, HomeMenuAction::Library});
   }
 
-  if (hasOpdsServers) {
-    items.push({tr(STR_OPDS_BROWSER), Opds, HomeMenuAction::OpdsBrowser});
+  if (hasPlugins) {
+    items.push({tr(STR_PLUGINS), UIIcon::Plugins, HomeMenuAction::Plugins});
   }
   if (hasBookmarks || hasClippings) {
     items.push({savedItemsLabel(hasBookmarks, hasClippings), BookmarkIcon, HomeMenuAction::Bookmarks});
@@ -281,13 +284,13 @@ HomeMenuEntries buildMinimalMenuItems(bool hasOpdsServers, bool hasReadingStats,
   return items;
 }
 
-HomeMenuEntries buildSelectableHomeMenuItems(bool hasOpdsServers, bool hasReadingStats, bool hasBookmarks,
+HomeMenuEntries buildSelectableHomeMenuItems(bool hasPlugins, bool hasReadingStats, bool hasBookmarks,
                                              bool hasClippings, bool includeContinueReading) {
   HomeMenuEntries items;
   if (includeContinueReading) {
     items.push({tr(STR_CONTINUE_READING), Book, HomeMenuAction::ContinueReading});
   }
-  appendHomeMenuItems(items, hasOpdsServers, hasReadingStats, hasBookmarks, hasClippings);
+  appendHomeMenuItems(items, hasPlugins, hasReadingStats, hasBookmarks, hasClippings);
   return items;
 }
 
@@ -297,8 +300,8 @@ HomeMenuAction homeActionForInitialMenuItem(HomeMenuItem item) {
       return HomeMenuAction::BrowseFiles;
     case HomeMenuItem::LIBRARY:
       return HomeMenuAction::Library;
-    case HomeMenuItem::OPDS_BROWSER:
-      return HomeMenuAction::OpdsBrowser;
+    case HomeMenuItem::PLUGINS:
+      return HomeMenuAction::Plugins;
     case HomeMenuItem::FILE_TRANSFER:
       return HomeMenuAction::FileTransfer;
     case HomeMenuItem::SETTINGS_MENU:
@@ -338,48 +341,14 @@ bool isAnyFrontButtonPressed(const MappedInputManager& mappedInput) {
 
 int minimalHomeNavCount(const bool hasCurrentBook) { return hasCurrentBook ? 4 : 3; }
 
-int minimalHomeCoverWidth(int coverHeight) {
-  (void)coverHeight;
-  return MinimalMetrics::homeCoverImageWidth;
-}
-
-int minimalHomeCoverHeight(int coverHeight) {
-  (void)coverHeight;
-  return MinimalMetrics::homeCoverImageHeight;
-}
-
-std::string minimalHomeCoverPath(const RecentBook& book, int coverHeight) {
+std::string exactHomeCoverPath(const RecentBook& book, const Rect& coverRect) {
   if (book.coverBmpPath.empty()) {
     return {};
   }
   if (FsHelpers::hasEpubExtension(book.path)) {
-    return Epub(book.path, "/.crosspoint")
-        .getAdaptiveThumbBmpPath(minimalHomeCoverWidth(coverHeight), minimalHomeCoverHeight(coverHeight));
+    return Epub(book.path, "/.crosspoint").getAdaptiveThumbBmpPath(coverRect.width, coverRect.height);
   }
-  return UITheme::getCoverThumbPath(book.coverBmpPath, minimalHomeCoverWidth(coverHeight),
-                                    minimalHomeCoverHeight(coverHeight));
-}
-
-int dashboardHomeCoverWidth(int coverHeight) {
-  (void)coverHeight;
-  return DashboardMetrics::homeCoverImageWidth;
-}
-
-int dashboardHomeCoverHeight(int coverHeight) {
-  (void)coverHeight;
-  return DashboardMetrics::homeCoverImageHeight;
-}
-
-std::string dashboardHomeCoverPath(const RecentBook& book, int coverHeight) {
-  if (book.coverBmpPath.empty()) {
-    return {};
-  }
-  if (FsHelpers::hasEpubExtension(book.path)) {
-    return Epub(book.path, "/.crosspoint")
-        .getAdaptiveThumbBmpPath(dashboardHomeCoverWidth(coverHeight), dashboardHomeCoverHeight(coverHeight));
-  }
-  return UITheme::getCoverThumbPath(book.coverBmpPath, dashboardHomeCoverWidth(coverHeight),
-                                    dashboardHomeCoverHeight(coverHeight));
+  return UITheme::getCoverThumbPath(book.coverBmpPath, coverRect.width, coverRect.height, false);
 }
 
 void appendCarouselCoverStateToKey(std::string& key, const RecentBook& book) {
@@ -406,7 +375,8 @@ void appendCarouselCoverStateToKey(std::string& key, const RecentBook& book) {
   key += '\0';
 }
 
-void buildCarouselCacheKey(const std::vector<RecentBook>& recentBooks, std::string& key, uint64_t& keyHash) {
+void buildCarouselCacheKey(const std::vector<RecentBook>& recentBooks, const GfxRenderer& renderer, std::string& key,
+                           uint64_t& keyHash) {
   key.clear();
   key.reserve(512);
   key += SETTINGS.filenameFallbackFont;
@@ -416,6 +386,8 @@ void buildCarouselCacheKey(const std::vector<RecentBook>& recentBooks, std::stri
   // Artwork includes Dark Mode's image-polarity correction. Progress, stats,
   // headers and menus are drawn live, so reading cannot invalidate this cache.
   key += SETTINGS.screenInverted ? "dark:1" : "dark:0";
+  key += "safe-home:1";
+  for (const auto edge : renderer.getViewableInsets().edges) key += static_cast<char>(edge);
   // Artwork positions follow the global header's reserved space.
   if (SETTINGS.displayStatusBarTextSize != 0) {
     key += "status-size:";
@@ -468,7 +440,7 @@ bool hasValidCarouselDiskCache(const std::vector<RecentBook>& recentBooks, const
 
   std::string cacheKey;
   uint64_t cacheKeyHash = 0;
-  buildCarouselCacheKey(recentBooks, cacheKey, cacheKeyHash);
+  buildCarouselCacheKey(recentBooks, renderer, cacheKey, cacheKeyHash);
 
   FsFile cacheFile;
   if (!Storage.openFileForRead("HOME", carouselCachePath(bookIdx), cacheFile)) {
@@ -496,7 +468,7 @@ int getHomeMenuSelectionOffset(const std::vector<RecentBook>& recentBooks) {
 // ---------------------------------------------------------------------------
 // Static carousel frame cache — survives HomeActivity re-creation so that
 // returning to home (e.g. after settings) doesn't re-read covers from SD.
-// Freed explicitly in onSelectBook() before entering the reader.
+// Freed explicitly in openHomeBook() before entering the reader.
 // ---------------------------------------------------------------------------
 namespace {
 class CarouselCache {
@@ -539,7 +511,7 @@ static_assert(HomeActivity::kMaxCachedBooks >= LyraCarouselMetrics::values.homeR
               "kMaxCachedBooks must cover all carousel slots");
 
 int HomeActivity::getMenuItemCount() const {
-  if (coverGridUi) return static_cast<int>(recentBooks.size()) + (hasOpdsServers ? 5 : 4);
+  if (coverGridUi) return static_cast<int>(recentBooks.size()) + (4 + hasPlugins);
   const auto& metrics = UITheme::getInstance().getMetrics();
   int count = 4;  // File Browser, Library, File transfer, Settings
   if (!metrics.homeContinueReadingInMenu && !recentBooks.empty()) {
@@ -547,9 +519,7 @@ int HomeActivity::getMenuItemCount() const {
   } else if (metrics.homeContinueReadingInMenu && !recentBooks.empty()) {
     count++;  // Continue Reading menu item
   }
-  if (hasOpdsServers) {
-    count++;
-  }
+  if (hasPlugins) count++;
   if (hasReadingStats) {
     count++;
   }
@@ -570,6 +540,11 @@ void HomeActivity::loadRecentBooks(int maxBooks) {
       break;
     }
 
+    // Keep the first available file as Continue Reading, even when it is an export.
+    if (!recentBooks.empty() && (library::isRootGeneratedLibraryFile(storedBook.path) ||
+                                 library::isLibraryResourceDirectory(storedBook.path))) {
+      continue;
+    }
     RecentBook book = storedBook;
     if (RecentBooksStore::isMissing(book)) {
       continue;
@@ -580,11 +555,25 @@ void HomeActivity::loadRecentBooks(int maxBooks) {
   }
 }
 
+namespace {
+// Home is already visible. Keep it on screen for a single missing cover,
+// but give feedback when a batch of new thumbnails needs generating.
+struct ThumbnailProgress {
+  int count = 0;
+  Rect popupRect;
+
+  void advance(GfxRenderer& renderer, int percent) {
+    if (++count == 1) return;
+    if (count == 2) popupRect = GUI.drawPopup(renderer, tr(STR_LOADING));
+    GUI.fillPopupProgress(renderer, popupRect, std::clamp(percent, 0, 100));
+  }
+};
+}  // namespace
+
 bool HomeActivity::loadCoverGridThumbnails() {
   recentsLoading = true;
-  bool showingLoading = false;
+  ThumbnailProgress progress;
   bool pathsChanged = false;
-  Rect popupRect;
   for (size_t i = 0; i < recentBooks.size(); ++i) {
     auto& book = recentBooks[i];
     if (book.coverState == RecentBook::CoverState::Missing || !Storage.exists(book.path.c_str())) continue;
@@ -600,29 +589,29 @@ bool HomeActivity::loadCoverGridThumbnails() {
       }
       pathsChanged = pathsChanged || !book.coverBmpPath.empty();
     }
-    const std::string thumbPath = UITheme::getCoverThumbPath(book.coverBmpPath, width, height, false);
+    const std::string thumbPath =
+        coverGridThumbnailPath(UITheme::getCoverThumbPath(book.coverBmpPath, width, height, false));
     if (thumbPath.empty()) continue;
     FsFile thumbFile;
     if (Storage.exists(thumbPath.c_str()) && Storage.openFileForRead("HOME", thumbPath, thumbFile)) {
       Bitmap thumb(thumbFile);
       const bool matches =
-          thumb.parseHeaders() == BmpReaderError::Ok && thumb.getWidth() == width && thumb.getHeight() == height;
+          thumb.parseHeaders() == BmpReaderError::Ok && thumb.is1Bit() && thumb.getWidth() == width &&
+          thumb.getHeight() == height && thumb.rewindToData() == BmpReaderError::Ok &&
+          thumbFile.position() + static_cast<uint64_t>(thumb.getRowBytes()) * height <= thumbFile.size();
       thumbFile.close();
       if (matches) continue;
+      // An interrupted write may have a correct header but no usable pixels.
+      Storage.remove(thumbPath.c_str());
     }
-    if (!showingLoading) {
-      showingLoading = true;
-      popupRect = GUI.drawPopup(renderer, tr(STR_LOADING));
-    }
-    // fillPopupProgress() refreshes the panel itself.
-    GUI.fillPopupProgress(renderer, popupRect, static_cast<int>(100 * i / std::max<size_t>(1, recentBooks.size())));
+    progress.advance(renderer, static_cast<int>(100 * i / recentBooks.size()));
     if (FsHelpers::hasEpubExtension(book.path)) {
       auto epub = makeUniqueNoThrow<Epub>(book.path, "/.crosspoint");
       if (!epub) {
         LOG_ERR("HOME", "Cannot allocate EPUB for cover grid thumbnail");
         continue;
       }
-      if (!epub->generateThumbBmpFromSource(width, height, &renderer, SETTINGS.getReaderFontId())) {
+      if (!epub->generateCoverGridThumbnail(width, height, &renderer, SETTINGS.getReaderFontId())) {
         LOG_ERR("HOME", "Cannot create cover grid thumbnail: %s", book.path.c_str());
       }
     } else if (FsHelpers::hasXtcExtension(book.path)) {
@@ -631,17 +620,19 @@ bool HomeActivity::loadCoverGridThumbnails() {
         LOG_ERR("HOME", "Cannot allocate XTC for cover grid thumbnail");
         continue;
       }
-      if (xtc->load()) xtc->generateThumbBmp(static_cast<uint16_t>(width), static_cast<uint16_t>(height));
+      if (xtc->load()) xtc->generateThumbBmp(static_cast<uint16_t>(width), static_cast<uint16_t>(height), true);
     }
   }
   recentsLoaded = true;
   recentsLoading = false;
   // The loading popup or newly resolved artwork must be replaced by a repaint.
-  return showingLoading || pathsChanged;
+  return progress.count > 0 || pathsChanged;
 }
 
 void HomeActivity::loadAllBookStats() {
+#if LOG_LEVEL >= 2
   const auto start = millis();
+#endif
   const int count = std::min(static_cast<int>(recentBooks.size()), kMaxCachedBooks);
   for (int i = 0; i < count; ++i) {
     cachedBookStats[i] = loadRecentBookStats(recentBooks[i]);
@@ -653,29 +644,23 @@ void HomeActivity::loadAllBookStats() {
 
 void HomeActivity::loadRecentCovers(int coverHeight) {
   recentsLoading = true;
-  bool showingLoading = false;
-  Rect popupRect;
-  // Every thumbnail generation path shows progress before its ZIP/image work.
-  auto showLoadingProgress = [&](const int value) {
-    if (!showingLoading) {
-      showingLoading = true;
-      // Thumbnail generation may need a 32 KB contiguous inflate buffer. The
-      // Home cover snapshot is only a redraw cache, so release it before ZIP
-      // work. Keep it when every thumbnail already exists: navigation can then
-      // restore the cover from RAM instead of decoding it from SD again.
-      if (coverBuffer) {
-        freeCoverBuffer();
-        coverRendered = false;
-      }
-      popupRect = GUI.drawPopup(renderer, tr(STR_LOADING));
+  ThumbnailProgress thumbnails;
+  auto prepareThumbnail = [&](int percent) {
+    // Release the redraw cache even when there is no popup. ZIP inflation
+    // can require a contiguous 32 KiB allocation on the first cover.
+    if (coverBuffer) {
+      freeCoverBuffer();
+      coverRendered = false;
     }
-    GUI.fillPopupProgress(renderer, popupRect, std::clamp(value, 0, 100));  // refreshes the panel itself
+    thumbnails.advance(renderer, percent);
   };
 
   const bool isCarouselTheme =
       static_cast<CrossPointSettings::UI_THEME>(SETTINGS.uiTheme) == CrossPointSettings::UI_THEME::LYRA_CAROUSEL;
   const bool isMinimal = isMinimalTheme();
   const bool isDashboard = isDashboardTheme();
+  const Rect homeCover = isDashboard ? DashboardTheme::getHomeCoverRect(renderer)
+                                     : (isMinimal ? MinimalTheme::getHomeCoverRect(renderer) : Rect{});
   const size_t recentBookCount = recentBooks.size();
   // Home only loads kMaxCachedBooks recents; fixed storage avoids an aborting std::vector allocation on low heap.
   std::array<char, kMaxCachedBooks> bookUpdated{};
@@ -703,7 +688,7 @@ void HomeActivity::loadRecentCovers(int coverHeight) {
         if (centerMissing || sideMissing) {
           if (FsHelpers::hasEpubExtension(book.path)) {
             Epub epub(book.path, "/.crosspoint");
-            showLoadingProgress(10 + progress * progressIncrement);
+            prepareThumbnail(10 + progress * progressIncrement);
             if (!epub.load(true, true, Epub::XLocationLoadMode::Skip)) {
               LOG_ERR("HOME", "carousel: failed to load EPUB cache for thumb generation: %s", book.path.c_str());
               coverRendered = false;
@@ -711,14 +696,18 @@ void HomeActivity::loadRecentCovers(int coverHeight) {
               progress++;
               continue;
             }
+            const int fontId = SETTINGS.getReaderFontId();
+            const bool paired = centerMissing && sideMissing &&
+                                epub.tryGenerateJpegThumbPair(
+                                    LyraCarouselTheme::kCenterThumbW, LyraCarouselTheme::kCenterThumbH,
+                                    LyraCarouselTheme::kSideCoverW, LyraCarouselTheme::kSideCoverH, renderer, fontId);
             bool success = true;
-            if (centerMissing)
+            if (!paired && centerMissing)
               success = epub.generateThumbBmp(LyraCarouselTheme::kCenterThumbW, LyraCarouselTheme::kCenterThumbH,
-                                              &renderer, SETTINGS.getReaderFontId()) &&
-                        success;
-            if (sideMissing)
+                                              &renderer, fontId);
+            if (!paired && sideMissing)
               success = epub.generateThumbBmp(LyraCarouselTheme::kSideCoverW, LyraCarouselTheme::kSideCoverH, &renderer,
-                                              SETTINGS.getReaderFontId()) &&
+                                              fontId) &&
                         success;
             if (!success) {
               if (!epub.hasCoverImage()) markCoverMissing(book);
@@ -730,7 +719,7 @@ void HomeActivity::loadRecentCovers(int coverHeight) {
           } else if (FsHelpers::hasXtcExtension(book.path)) {
             Xtc xtc(book.path, "/.crosspoint");
             if (xtc.load()) {
-              showLoadingProgress(10 + progress * progressIncrement);
+              prepareThumbnail(10 + progress * progressIncrement);
               bool success = true;
               if (centerMissing)
                 success =
@@ -750,17 +739,16 @@ void HomeActivity::loadRecentCovers(int coverHeight) {
         // Non-carousel: generate the active theme's thumbnail size.
         const bool supportsExactHomeThumb =
             FsHelpers::hasEpubExtension(book.path) || FsHelpers::hasXtcExtension(book.path);
-        const bool useDashboardThumb = isDashboard && supportsExactHomeThumb;
-        const bool useMinimalThumb = isMinimal && supportsExactHomeThumb;
-        const bool useExactHomeThumb = useDashboardThumb || useMinimalThumb;
-        const std::string coverPath =
-            useDashboardThumb ? dashboardHomeCoverPath(book, coverHeight)
-                              : (useMinimalThumb ? minimalHomeCoverPath(book, coverHeight)
-                                                 : UITheme::getCoverThumbPath(book.coverBmpPath, coverHeight));
+        const bool useExactHomeThumb = (isDashboard || isMinimal) && supportsExactHomeThumb;
+        // Never pass fully clipped bounds to converters: zero dimensions select
+        // their default thumbnail size instead of the layout's image size.
+        if (useExactHomeThumb && (homeCover.width <= 0 || homeCover.height <= 0)) continue;
+        const std::string coverPath = useExactHomeThumb ? exactHomeCoverPath(book, homeCover)
+                                                        : UITheme::getCoverThumbPath(book.coverBmpPath, coverHeight);
         if (coverPath.empty() || !Storage.exists(coverPath.c_str())) {
           if (FsHelpers::hasEpubExtension(book.path)) {
             Epub epub(book.path, "/.crosspoint");
-            showLoadingProgress(10 + progress * progressIncrement);
+            prepareThumbnail(10 + progress * progressIncrement);
             if (!epub.load(true, true, Epub::XLocationLoadMode::Skip)) {
               LOG_ERR("HOME", "failed to load EPUB cache for thumb generation: %s", book.path.c_str());
               coverRendered = false;
@@ -768,16 +756,10 @@ void HomeActivity::loadRecentCovers(int coverHeight) {
               progress++;
               continue;
             }
-            const bool success =
-                useDashboardThumb
-                    ? epub.generateAdaptiveThumbBmp(dashboardHomeCoverWidth(coverHeight),
-                                                    dashboardHomeCoverHeight(coverHeight), &renderer,
-                                                    SETTINGS.getReaderFontId())
-                    : (useExactHomeThumb
-                           ? epub.generateAdaptiveThumbBmp(minimalHomeCoverWidth(coverHeight),
-                                                           minimalHomeCoverHeight(coverHeight), &renderer,
-                                                           SETTINGS.getReaderFontId())
-                           : epub.generateThumbBmp(0, coverHeight, &renderer, SETTINGS.getReaderFontId()));
+            const bool success = useExactHomeThumb
+                                     ? epub.generateAdaptiveThumbBmp(homeCover.width, homeCover.height, &renderer,
+                                                                     SETTINGS.getReaderFontId())
+                                     : epub.generateThumbBmp(0, coverHeight, &renderer, SETTINGS.getReaderFontId());
             if (!success) {
               if (!epub.hasCoverImage()) markCoverMissing(book);
             } else if (bookIdx < bookUpdated.size()) {
@@ -788,15 +770,10 @@ void HomeActivity::loadRecentCovers(int coverHeight) {
           } else if (FsHelpers::hasXtcExtension(book.path)) {
             Xtc xtc(book.path, "/.crosspoint");
             if (xtc.load()) {
-              showLoadingProgress(10 + progress * progressIncrement);
-              const bool success =
-                  useDashboardThumb
-                      ? xtc.generateThumbBmp(static_cast<uint16_t>(dashboardHomeCoverWidth(coverHeight)),
-                                             static_cast<uint16_t>(dashboardHomeCoverHeight(coverHeight)))
-                      : (useExactHomeThumb
-                             ? xtc.generateThumbBmp(static_cast<uint16_t>(minimalHomeCoverWidth(coverHeight)),
-                                                    static_cast<uint16_t>(minimalHomeCoverHeight(coverHeight)))
-                             : xtc.generateThumbBmp(coverHeight));
+              prepareThumbnail(10 + progress * progressIncrement);
+              const bool success = useExactHomeThumb ? xtc.generateThumbBmp(static_cast<uint16_t>(homeCover.width),
+                                                                            static_cast<uint16_t>(homeCover.height))
+                                                     : xtc.generateThumbBmp(coverHeight);
               if (success) {
                 if (bookIdx < bookUpdated.size()) bookUpdated[bookIdx] = true;
               }
@@ -827,12 +804,12 @@ void HomeActivity::loadRecentCovers(int coverHeight) {
 void HomeActivity::onEnter() {
   {
     RenderLock lock(*this);
-    filenameFontSystem.ensureLoaded(renderer);
+    filenameFontSystem.refreshIfLoaded(renderer);
   }
 
   Activity::onEnter();
 
-  hasOpdsServers = OPDS_STORE.hasServers();
+  hasPlugins = SETTINGS.pluginsEnabled != 0;
   if (UITheme::hasCoverGridHome()) {
     coverGridUi = makeUniqueNoThrow<CoverGridHomeUi>(renderer);
     if (!coverGridUi) LOG_ERR("HOME", "Cannot allocate cover grid UI; using standard Home");
@@ -870,20 +847,17 @@ void HomeActivity::onEnter() {
       return false;
     }
 
-    for (int i = 0; i < static_cast<int>(recentBooks.size()); ++i) {
-      if (recentBooks[i].path == path) {
-        if (metrics.homeRecentBooksCount == 1 && i > 0 && !coverGridUi) {
-          std::rotate(recentBooks.begin(), recentBooks.begin() + i, recentBooks.end());
-          selectorIndex = 0;
-          lastCarouselBookIndex = 0;
-        } else {
-          selectorIndex = i;
-          lastCarouselBookIndex = i;
-        }
-        return true;
-      }
+    const auto selected =
+        std::find_if(recentBooks.begin(), recentBooks.end(), [&](const RecentBook& book) { return book.path == path; });
+    if (selected == recentBooks.end()) return false;
+    if (metrics.homeRecentBooksCount == 1 && selected != recentBooks.begin() && !coverGridUi) {
+      std::rotate(recentBooks.begin(), selected, recentBooks.end());
+      selectorIndex = 0;
+    } else {
+      selectorIndex = static_cast<int>(selected - recentBooks.begin());
     }
-    return false;
+    lastCarouselBookIndex = selectorIndex;
+    return true;
   };
 
   if (!selectInitialBook(initialBookPath)) {
@@ -907,28 +881,34 @@ void HomeActivity::onEnter() {
       case HomeMenuItem::LIBRARY:
         selectorIndex = base + 1;
         break;
-      case HomeMenuItem::OPDS_BROWSER:
+      case HomeMenuItem::PLUGINS:
         selectorIndex = base + 2;
         break;
       case HomeMenuItem::FILE_TRANSFER:
-        selectorIndex = base + (hasOpdsServers ? 3 : 2);
+        selectorIndex = base + 2 + hasPlugins;
         break;
       case HomeMenuItem::SETTINGS_MENU:
-        selectorIndex = base + (hasOpdsServers ? 4 : 3);
+        selectorIndex = base + 3 + hasPlugins;
         break;
       case HomeMenuItem::NONE:
         break;
     }
-    coverGridUi->begin(recentBooks, hasOpdsServers, gridHasContinueReading,
+    coverGridUi->begin(recentBooks, hasPlugins, gridHasContinueReading,
                        gridHasContinueReading ? loadRecentBookProgress(recentBooks.front()) : -1.0f);
   } else if (initialMenuItem != HomeMenuItem::NONE) {
     const bool includeContinueReading = metrics.homeContinueReadingInMenu && !recentBooks.empty();
-    const auto menuItems = buildSelectableHomeMenuItems(hasOpdsServers, hasReadingStats, hasBookmarks, hasClippings,
-                                                        includeContinueReading);
+    const auto menuItems =
+        buildSelectableHomeMenuItems(hasPlugins, hasReadingStats, hasBookmarks, hasClippings, includeContinueReading);
     const int menuIndex = findMenuActionIndex(menuItems, homeActionForInitialMenuItem(initialMenuItem));
     if (menuIndex >= 0) {
       selectorIndex = getHomeMenuSelectionOffset(recentBooks) + menuIndex;
     }
+  }
+
+  if (usesMinimalHomeInteraction() && initialMenuItem == HomeMenuItem::PLUGINS && hasPlugins) {
+    minimalMenuOpen = true;
+    const auto menuItems = buildMinimalMenuItems(hasPlugins, hasReadingStats, hasBookmarks, hasClippings);
+    minimalMenuIndex = findMenuActionIndex(menuItems, HomeMenuAction::Plugins);
   }
 
   if (isCarouselTheme && hasValidCarouselDiskCache(recentBooks, renderer, getHighlightedBookIndex())) {
@@ -965,6 +945,7 @@ void HomeActivity::showNextRecentBookOnHome() {
     return;
   }
 
+  heldCoverIndex = -1;
   std::rotate(recentBooks.begin(), recentBooks.begin() + 1, recentBooks.end());
   selectorIndex = 0;
   lastCarouselBookIndex = 0;
@@ -1215,15 +1196,16 @@ bool HomeActivity::allocateCarouselFrameSlots(int targetFrameCount) {
 
 void HomeActivity::renderCarouselFrameToCurrentBuffer(int bookIdx) {
   const auto& metrics = UITheme::getInstance().getMetrics();
+  const auto safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+  const int homeTop = metrics.homeTopPadding + UITheme::getHeaderRect(renderer, 0).y - metrics.topPadding;
   // Frame snapshots are independent of the live Home cover state in the members.
   bool frameCoverRendered = false, frameCoverStored = false, frameBufferRestored = false;
   LyraCarouselTheme::setPreRenderIndex(bookIdx);
   renderer.clearScreen();
   // Snapshot the expensive artwork only. Fresh progress/stats and controls are
   // added after restoring it, without rereading or repainting the covers.
-  GUI.drawRecentBookCover(renderer,
-                          Rect{0, metrics.homeTopPadding, renderer.getScreenWidth(), metrics.homeCoverTileHeight},
-                          recentBooks, static_cast<int>(recentBooks.size()), frameCoverRendered, frameCoverStored,
+  GUI.drawRecentBookCover(renderer, Rect{safe.x, homeTop, safe.width, metrics.homeCoverTileHeight}, recentBooks,
+                          static_cast<int>(recentBooks.size()), frameCoverRendered, frameCoverStored,
                           frameBufferRestored, []() { return true; });
 }
 
@@ -1264,7 +1246,9 @@ bool HomeActivity::saveCarouselFrameToDisk(uint64_t cacheKeyHash, int bookCount,
     return false;
   }
 
+#if LOG_LEVEL >= 2
   const auto start = millis();
+#endif
   // Save only the viewed position. Other positions are prepared when selected,
   // so entering Home never renders or writes the entire carousel in advance.
   const bool writeFailed = file.write(carouselFrames[slotIdx], renderer.getBufferSize()) != renderer.getBufferSize();
@@ -1330,7 +1314,7 @@ bool HomeActivity::loadCarouselFrameFromDisk(uint64_t cacheKeyHash, int bookCoun
   return true;
 }
 
-int HomeActivity::chooseCarouselEvictionSlot(int centerIdx, int bookCount, std::optional<int> protectedBookIdx) const {
+int HomeActivity::chooseCarouselEvictionSlot(int centerIdx, int bookCount, std::optional<int> protectedBookIdx) {
   for (int i = 0; i < kCarouselFrameCount; ++i) {
     if (gCarouselCache.frames[i] && gCarouselCache.frameBookIdx[i] < 0) {
       return i;
@@ -1361,7 +1345,7 @@ void HomeActivity::preRenderCarouselFrames() {
   // reuse a stale snapshot built before carousel-sized thumbs existed.
   std::string newKey;
   uint64_t newKeyHash = 0;
-  buildCarouselCacheKey(recentBooks, newKey, newKeyHash);
+  buildCarouselCacheKey(recentBooks, renderer, newKey, newKeyHash);
 
   // Cache hit: same books in same order — reuse without any SD reads
   if (newKey == gCarouselCache.key && gCarouselCache.frameCount > 0) {
@@ -1393,6 +1377,124 @@ void HomeActivity::preRenderCarouselFrames() {
   if (!loaded) saveCarouselFrameToDisk(newKeyHash, bookCount, initialBookIdx, 0);
 }
 
+bool HomeActivity::handleCoverLongPress() {
+  int x = 0;
+  int y = 0;
+  if (minimalMenuOpen) {
+    heldCoverIndex = -1;
+    return false;
+  }
+  if (mappedInput.wasScreenTouchDown(x, y)) {
+    heldCoverIndex = -1;
+    mappedInput.wasCoverTouchedDown(heldCoverIndex);
+    return false;
+  }
+  if (heldCoverIndex < 0) return false;
+  if (!mappedInput.isScreenTouchHeld(x, y)) {
+    heldCoverIndex = -1;
+    return false;
+  }
+  if (!mappedInput.wasScreenLongPress(x, y)) return false;
+
+  // Use the book from touch-down. Carousel can move the cover before the hold fires.
+  const int bookIndex = std::exchange(heldCoverIndex, -1);
+  mappedInput.suppressCurrentTouchContact();
+  if (coverGridUi) {
+    RenderLock lock(*this);
+    coverGridUi->cancelTouch();
+  }
+  carouselCoverTouchDownIndex = -1;
+  carouselCoverTouchDownWasSelected = false;
+  carouselMenuTouchDownIndex = -1;
+  showBookActionMenu(bookIndex);
+  return true;
+}
+
+void HomeActivity::reloadAfterBookAction(const std::string& bookPath) {
+  auto home =
+      makeUniqueNoThrow<HomeActivity>(renderer, mappedInput, HomeMenuItem::NONE, HalDisplay::FAST_REFRESH, bookPath);
+  if (!home) {
+    LOG_ERR("HOME", "Cannot reload Home after book action");
+    return;
+  }
+  activityManager.replaceActivity(std::move(home));
+}
+
+void HomeActivity::showBookActionMenu(const int index) {
+  std::string path;
+  std::string title;
+  {
+    RenderLock lock(*this);
+    if (index < 0 || index >= getVisibleRecentBookCount()) return;
+    path = recentBooks[index].path;
+    title = recentBooks[index].title;
+  }
+  if (title.empty()) title = path.substr(path.find_last_of('/') + 1);
+
+  auto menu = makeUniqueNoThrow<FileBrowserActionActivity>(renderer, mappedInput, title,
+                                                           BookActions::buildFileActionItems(path));
+  if (!menu) {
+    LOG_ERR("HOME", "Cannot allocate book action menu");
+    return;
+  }
+  startActivityForResult(std::move(menu), [this, path, title](const ActivityResult& result) {
+    if (result.isCancelled) return;
+    const auto* choice = std::get_if<FileBrowserActionResult>(&result.data);
+    if (!choice) {
+      LOG_ERR("HOME", "Book action result missing");
+      return;
+    }
+    const auto action = static_cast<FileBrowserAction>(choice->action);
+    if (BookActions::handleBookAction(*this, renderer, mappedInput, action, path, title,
+                                      [this, path] { reloadAfterBookAction(path); })) {
+      return;
+    }
+    switch (action) {
+      case FileBrowserAction::Rename:
+        BookActions::promptRenameFile(*this, renderer, mappedInput, path,
+                                      [this](const std::string& newPath) { reloadAfterBookAction(newPath); });
+        break;
+      case FileBrowserAction::Delete: {
+        auto confirm =
+            makeUniqueNoThrow<ConfirmationActivity>(renderer, mappedInput, tr(STR_DELETE_ITEM_CONFIRM), title);
+        if (!confirm) {
+          LOG_ERR("HOME", "Cannot allocate book deletion confirmation");
+          return;
+        }
+        startActivityForResult(std::move(confirm), [this, path](const ActivityResult& confirmation) {
+          if (confirmation.isCancelled || !BookActions::deleteFile(path)) return;
+          RECENT_BOOKS.removeByPath(path);
+          reloadAfterBookAction({});
+        });
+        break;
+      }
+      case FileBrowserAction::SyncProgress: {
+        PendingOverlayResume resume;
+        resume.origin = PendingOverlayOrigin::Home;
+        BookActions::syncProgress(renderer, mappedInput, path, std::move(resume));
+        break;
+      }
+      case FileBrowserAction::SendNearby:
+        activityManager.goToNearbyBookSend(path, false);
+        break;
+      case FileBrowserAction::ToggleCompleted: {
+        bool completed = false;
+        if (BookActions::toggleBookCompleted(path, title, completed)) {
+          {
+            RenderLock lock(*this);
+            BookActions::drawToast(renderer, completed ? tr(STR_MARKED_FINISHED) : tr(STR_MARKED_UNFINISHED));
+          }
+          delay(1000);
+          reloadAfterBookAction(path);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  });
+}
+
 void HomeActivity::loop() {
   if (quickActionsLongPowerHandled) {
     if (!mappedInput.isPressed(MappedInputManager::Button::Power)) {
@@ -1409,7 +1511,11 @@ void HomeActivity::loop() {
     return;
   }
 
-  if (quickActionsPopup.handleInput(mappedInput, [this] { requestUpdate(); })) return;
+  if (quickActionsPopup.handleInput(mappedInput, [this] { requestUpdate(); })) {
+    heldCoverIndex = -1;
+    return;
+  }
+  if (handleCoverLongPress()) return;
 
   if (coverGridUi) {
     const int touched = coverGridUi->selectedAction(mappedInput);
@@ -1421,7 +1527,7 @@ void HomeActivity::loop() {
     }
     if (mappedInput.wasPressed(MappedInputManager::Button::Back)) backPressSeen = true;
     if (mappedInput.wasReleased(MappedInputManager::Button::Back) && backPressSeen && gridHasContinueReading) {
-      onSelectBook(recentBooks.front().path);
+      openHomeBook(recentBooks.front().path);
       return;
     }
     if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
@@ -1440,10 +1546,10 @@ void HomeActivity::loop() {
     buttonNavigator.onPressAndContinuous({MappedInputManager::Button::Up}, [&] { cycleBand(0, bookCount, -1); });
     buttonNavigator.onPressAndContinuous({MappedInputManager::Button::Down}, [&] { cycleBand(0, bookCount, 1); });
     buttonNavigator.onPressAndContinuous({MappedInputManager::Button::Left}, [this, &cycleBand] {
-      cycleBand(static_cast<int>(recentBooks.size()), hasOpdsServers ? 5 : 4, -1);
+      cycleBand(static_cast<int>(recentBooks.size()), 4 + hasPlugins, -1);
     });
     buttonNavigator.onPressAndContinuous({MappedInputManager::Button::Right}, [this, &cycleBand] {
-      cycleBand(static_cast<int>(recentBooks.size()), hasOpdsServers ? 5 : 4, 1);
+      cycleBand(static_cast<int>(recentBooks.size()), 4 + hasPlugins, 1);
     });
     return;
   }
@@ -1471,7 +1577,7 @@ void HomeActivity::loop() {
     }
 
     if (minimalMenuOpen) {
-      const auto menuItems = buildMinimalMenuItems(hasOpdsServers, hasReadingStats, hasBookmarks, hasClippings);
+      const auto menuItems = buildMinimalMenuItems(hasPlugins, hasReadingStats, hasBookmarks, hasClippings);
       const int menuCount = static_cast<int>(menuItems.size());
       if (menuCount <= 0) {
         minimalMenuOpen = false;
@@ -1492,8 +1598,8 @@ void HomeActivity::loop() {
           case HomeMenuAction::Library:
             onLibraryOpen();
             break;
-          case HomeMenuAction::OpdsBrowser:
-            onOpdsBrowserOpen();
+          case HomeMenuAction::Plugins:
+            onPluginsOpen();
             break;
           case HomeMenuAction::ReadingStats:
             onReadingStatsOpen();
@@ -1690,9 +1796,8 @@ void HomeActivity::loop() {
   const int previousHighlightedBookIdx = getHighlightedBookIndex();
   const int visibleBookCount = getVisibleRecentBookCount();
   const int carouselMenuItemCount =
-      isCarousel
-          ? static_cast<int>(buildHomeMenuItems(hasOpdsServers, hasReadingStats, hasBookmarks, hasClippings).size())
-          : 0;
+      isCarousel ? static_cast<int>(buildHomeMenuItems(hasPlugins, hasReadingStats, hasBookmarks, hasClippings).size())
+                 : 0;
 
   MappedInputManager::SwipeDir carouselSwipe = MappedInputManager::SwipeDir::None;
   int carouselSwipeStartX = 0;
@@ -1737,8 +1842,8 @@ void HomeActivity::loop() {
       case HomeMenuAction::Library:
         onLibraryOpen();
         break;
-      case HomeMenuAction::OpdsBrowser:
-        onOpdsBrowserOpen();
+      case HomeMenuAction::Plugins:
+        onPluginsOpen();
         break;
       case HomeMenuAction::ReadingStats:
         onReadingStatsOpen();
@@ -1758,11 +1863,11 @@ void HomeActivity::loop() {
   auto activateSelectedHomeItem = [this, visibleBookCount, &activateHomeMenuAction]() {
     const auto& metrics = UITheme::getInstance().getMetrics();
     if (!metrics.homeContinueReadingInMenu && selectorIndex < visibleBookCount) {
-      onSelectBook(recentBooks[selectorIndex].path);
+      openHomeBook(recentBooks[selectorIndex].path);
       return;
     }
 
-    auto menuItems = buildSelectableHomeMenuItems(hasOpdsServers, hasReadingStats, hasBookmarks, hasClippings,
+    auto menuItems = buildSelectableHomeMenuItems(hasPlugins, hasReadingStats, hasBookmarks, hasClippings,
                                                   metrics.homeContinueReadingInMenu && !recentBooks.empty());
     const int menuSelectedIndex = selectorIndex - getHomeMenuSelectionOffset(recentBooks);
     if (menuSelectedIndex < 0 || menuSelectedIndex >= static_cast<int>(menuItems.size())) {
@@ -1809,7 +1914,7 @@ void HomeActivity::loop() {
       if (activate && mappedInput.wasItemTapped(touchedMenuIndex)) {
         if (touchedMenuIndex < 0 || touchedMenuIndex >= menuItemCount) return false;
         carouselMenuTouchDownIndex = -1;
-        const auto menuItems = buildHomeMenuItems(hasOpdsServers, hasReadingStats, hasBookmarks, hasClippings);
+        const auto menuItems = buildHomeMenuItems(hasPlugins, hasReadingStats, hasBookmarks, hasClippings);
         activateHomeMenuAction(menuItems[touchedMenuIndex].action);
         return true;
       }
@@ -1944,7 +2049,7 @@ void HomeActivity::loop() {
     }
   } else {
     const auto& metrics = UITheme::getInstance().getMetrics();
-    const auto menuItems = buildSelectableHomeMenuItems(hasOpdsServers, hasReadingStats, hasBookmarks, hasClippings,
+    const auto menuItems = buildSelectableHomeMenuItems(hasPlugins, hasReadingStats, hasBookmarks, hasClippings,
                                                         metrics.homeContinueReadingInMenu && !recentBooks.empty());
     auto handleTouch = [&](const bool activate) {
       int touchedBookIndex = -1;
@@ -2005,7 +2110,7 @@ void HomeActivity::loop() {
 void HomeActivity::activateCoverGridSelection() {
   if (selectorIndex < 0) return;
   if (selectorIndex < static_cast<int>(recentBooks.size())) {
-    onSelectBook(recentBooks[selectorIndex].path);
+    openHomeBook(recentBooks[selectorIndex].path);
     return;
   }
   const int tab = selectorIndex - static_cast<int>(recentBooks.size());
@@ -2017,21 +2122,21 @@ void HomeActivity::activateCoverGridSelection() {
       onLibraryOpen();
       break;
     case 2:
-      if (hasOpdsServers) {
-        onOpdsBrowserOpen();
+      if (hasPlugins) {
+        onPluginsOpen();
       } else {
         onFileTransferOpen();
       }
       break;
     case 3:
-      if (hasOpdsServers) {
+      if (hasPlugins) {
         onFileTransferOpen();
       } else {
         onSettingsOpen();
       }
       break;
     case 4:
-      if (hasOpdsServers) onSettingsOpen();
+      if (hasPlugins) onSettingsOpen();
       break;
   }
 }
@@ -2078,8 +2183,8 @@ void HomeActivity::render(RenderLock&&) {
   invalidatePolarityMismatchedCaches();
 
   const auto& metrics = UITheme::getInstance().getMetrics();
-  const auto pageWidth = renderer.getScreenWidth();
-  const auto pageHeight = renderer.getScreenHeight();
+  const auto safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+  const int homeTop = metrics.homeTopPadding + UITheme::getHeaderRect(renderer, 0).y - metrics.topPadding;
   const auto displayHomeBuffer = [this] {
     renderer.displayBuffer(initialRefreshMode);
     initialRefreshMode = HalDisplay::FAST_REFRESH;
@@ -2110,10 +2215,10 @@ void HomeActivity::render(RenderLock&&) {
     renderer.clearScreen();
 
     if (minimalMenuOpen) {
-      GUI.drawHeader(renderer, Rect{0, metrics.topPadding, pageWidth, metrics.homeTopPadding}, nullptr);
-      const auto menuItems = buildMinimalMenuItems(hasOpdsServers, hasReadingStats, hasBookmarks, hasClippings);
+      GUI.drawHeader(renderer, UITheme::getHeaderRect(renderer, metrics.homeTopPadding), nullptr);
+      const auto menuItems = buildMinimalMenuItems(hasPlugins, hasReadingStats, hasBookmarks, hasClippings);
       GUI.drawButtonMenu(
-          renderer, Rect{0, metrics.homeTopPadding, pageWidth, pageHeight - metrics.homeTopPadding},
+          renderer, Rect{safe.x, homeTop, safe.width, std::max(0, safe.y + safe.height - homeTop)},
           static_cast<int>(menuItems.size()), minimalMenuIndex,
           [&menuItems](int index) { return menuItems[index].label; },
           [&menuItems](int index) { return menuItems[index].icon; });
@@ -2127,15 +2232,15 @@ void HomeActivity::render(RenderLock&&) {
     }
 
     bool bufferRestored = coverBufferStored && restoreCoverBuffer();
-    GUI.drawHeader(renderer, Rect{0, metrics.topPadding, pageWidth, metrics.homeTopPadding}, nullptr);
+    GUI.drawHeader(renderer, UITheme::getHeaderRect(renderer, metrics.homeTopPadding), nullptr);
 
-    coverRectX = 0;
-    coverRectY = metrics.homeTopPadding;
-    coverRectW = pageWidth;
+    coverRectX = safe.x;
+    coverRectY = homeTop;
+    coverRectW = safe.width;
     coverRectH = metrics.homeCoverTileHeight;
 
-    GUI.drawRecentBookCover(renderer, Rect{0, metrics.homeTopPadding, pageWidth, metrics.homeCoverTileHeight},
-                            recentBooks, selectorIndex, coverRendered, coverBufferStored, bufferRestored,
+    GUI.drawRecentBookCover(renderer, Rect{safe.x, homeTop, safe.width, metrics.homeCoverTileHeight}, recentBooks,
+                            selectorIndex, coverRendered, coverBufferStored, bufferRestored,
                             std::bind(&HomeActivity::storeCoverBuffer, this),
                             (isDashboardTheme() || hasAnyBookStats(currentBookStats)) ? &currentBookStats : nullptr,
                             currentBookProgressPercent, &globalStats, currentBookChapterTitle.c_str());
@@ -2185,14 +2290,14 @@ void HomeActivity::render(RenderLock&&) {
       LyraCarouselTheme::setPreRenderIndex(centerIdx);
 
       // The snapshot contains artwork only; all changing UI uses current state.
-      const Rect coverRect{0, metrics.homeTopPadding, pageWidth, metrics.homeCoverTileHeight};
+      const Rect coverRect{safe.x, homeTop, safe.width, metrics.homeCoverTileHeight};
       const auto& carouselTheme = static_cast<const LyraCarouselTheme&>(GUI);
-      GUI.drawHeader(renderer, Rect{0, metrics.topPadding, pageWidth, metrics.homeTopPadding}, nullptr);
+      GUI.drawHeader(renderer, UITheme::getHeaderRect(renderer, metrics.homeTopPadding), nullptr);
       GUI.drawCarouselBorder(renderer, coverRect, recentBooks, centerIdx, inCarouselRow);
       carouselTheme.drawReadingProgress(renderer, coverRect, recentBooks,
                                         hasAnyBookStats(currentBookStats) ? &currentBookStats : nullptr,
                                         currentBookProgressPercent);
-      const auto menuItems = buildHomeMenuItems(hasOpdsServers, hasReadingStats, hasBookmarks, hasClippings);
+      const auto menuItems = buildHomeMenuItems(hasPlugins, hasReadingStats, hasBookmarks, hasClippings);
       const int menuHighlightIndex = mappedInput.hasTouchHardware()
                                          ? carouselMenuTouchDownIndex
                                          : (inCarouselRow ? -1 : selectorIndex - static_cast<int>(recentBooks.size()));
@@ -2217,7 +2322,7 @@ void HomeActivity::render(RenderLock&&) {
   renderer.clearScreen();
   bool bufferRestored = coverBufferStored && restoreCoverBuffer();
 
-  auto menuItems = buildSelectableHomeMenuItems(hasOpdsServers, hasReadingStats, hasBookmarks, hasClippings,
+  auto menuItems = buildSelectableHomeMenuItems(hasPlugins, hasReadingStats, hasBookmarks, hasClippings,
                                                 metrics.homeContinueReadingInMenu && !recentBooks.empty());
   int homeCoverTileHeight = metrics.homeCoverTileHeight;
   if (SETTINGS.uiTheme == CrossPointSettings::UI_THEME::CLASSIC) {
@@ -2226,30 +2331,29 @@ void HomeActivity::render(RenderLock&&) {
     const int menuRows = std::min(4, static_cast<int>(menuItems.size()));
     const int requiredMenuHeight =
         metrics.verticalSpacing + menuRows * metrics.menuRowHeight + std::max(0, menuRows - 1) * metrics.menuSpacing;
-    const int maxCoverHeight = pageHeight - UITheme::getButtonHintsReserve(renderer) - metrics.homeTopPadding -
-                               metrics.homeMenuTopOffset - requiredMenuHeight;
+    const int maxCoverHeight = safe.y + safe.height - homeTop - metrics.homeMenuTopOffset - requiredMenuHeight;
     homeCoverTileHeight = std::clamp(maxCoverHeight, 0, metrics.homeCoverTileHeight);
   }
 
-  GUI.drawHeader(renderer, Rect{0, metrics.topPadding, pageWidth, metrics.homeTopPadding},
+  GUI.drawHeader(renderer, UITheme::getHeaderRect(renderer, metrics.homeTopPadding),
                  metrics.homeContinueReadingInMenu && !recentBooks.empty() ? recentBooks[0].title.c_str() : nullptr,
                  nullptr, false, true, true);
 
   // Record the tile rect so storeCoverBuffer (called from the theme) knows
   // which sub-region of the framebuffer to snapshot. ~16 KB in Portrait
   // instead of the 48 KB full framebuffer the previous bind captured.
-  coverRectX = 0;
-  coverRectY = metrics.homeTopPadding;
-  coverRectW = pageWidth;
+  coverRectX = safe.x;
+  coverRectY = homeTop;
+  coverRectW = safe.width;
   coverRectH = homeCoverTileHeight;
 
-  GUI.drawRecentBookCover(renderer, Rect{0, metrics.homeTopPadding, pageWidth, homeCoverTileHeight}, recentBooks,
-                          selectorIndex, coverRendered, coverBufferStored, bufferRestored,
+  GUI.drawRecentBookCover(renderer, Rect{safe.x, homeTop, safe.width, homeCoverTileHeight}, recentBooks, selectorIndex,
+                          coverRendered, coverBufferStored, bufferRestored,
                           std::bind(&HomeActivity::storeCoverBuffer, this),
                           hasAnyBookStats(currentBookStats) ? &currentBookStats : nullptr, currentBookProgressPercent);
 
-  const int menuStartY = metrics.homeTopPadding + homeCoverTileHeight + metrics.homeMenuTopOffset;
-  const int menuEndY = pageHeight - UITheme::getButtonHintsReserve(renderer);
+  const int menuStartY = homeTop + homeCoverTileHeight + metrics.homeMenuTopOffset;
+  const int menuEndY = safe.y + safe.height;
   const int menuHeight = std::max(0, menuEndY - menuStartY);
 
   const bool isCarouselTheme =
@@ -2258,7 +2362,7 @@ void HomeActivity::render(RenderLock&&) {
                                     ? carouselMenuTouchDownIndex
                                     : selectorIndex - getHomeMenuSelectionOffset(recentBooks);
   GUI.drawButtonMenu(
-      renderer, Rect{0, menuStartY, pageWidth, menuHeight}, static_cast<int>(menuItems.size()), menuSelectedIndex,
+      renderer, Rect{safe.x, menuStartY, safe.width, menuHeight}, static_cast<int>(menuItems.size()), menuSelectedIndex,
       [&menuItems](int index) { return menuItems[index].label; },
       [&menuItems](int index) { return menuItems[index].icon; });
 
@@ -2294,7 +2398,7 @@ void HomeActivity::renderCarouselFrame(int bookIdx, int slotIdx) {
     LOG_ERR("HOME", "carousel: invalid frame slot %d", slotIdx);
     return;
   }
-  uint8_t* frameBuffer = renderer.getFrameBuffer();
+  const uint8_t* frameBuffer = renderer.getFrameBuffer();
   if (!frameBuffer || !gCarouselCache.frames[slotIdx]) return;
   renderCarouselFrameToCurrentBuffer(bookIdx);
 
@@ -2303,7 +2407,7 @@ void HomeActivity::renderCarouselFrame(int bookIdx, int slotIdx) {
   carouselFrames[slotIdx] = gCarouselCache.frames[slotIdx];
 }
 
-void HomeActivity::onSelectBook(const std::string& path) {
+void HomeActivity::openHomeBook(const std::string& path) {
   // renderCarouselFrame() uses the same static cache on the render task. Hold
   // its lock while invalidating so a book selection cannot free a destination
   // buffer midway through the snapshot copy.
@@ -2315,7 +2419,7 @@ void HomeActivity::onSelectBook(const std::string& path) {
   if (Storage.exists(CAROUSEL_CACHE_TMP_PATH)) {
     Storage.remove(CAROUSEL_CACHE_TMP_PATH);
   }
-  activityManager.goToReader(path);
+  activityManager.goToSelectedBook(path);
 }
 
 void HomeActivity::onMinimalBrowseOpen() {
@@ -2335,7 +2439,7 @@ void HomeActivity::onContinueReading() {
       static_cast<CrossPointSettings::UI_THEME>(SETTINGS.uiTheme) == CrossPointSettings::UI_THEME::LYRA_CAROUSEL;
   const int bookIndex = isCarousel ? getHighlightedBookIndex() : 0;
   if (bookIndex >= 0 && bookIndex < static_cast<int>(recentBooks.size())) {
-    onSelectBook(recentBooks[bookIndex].path);
+    openHomeBook(recentBooks[bookIndex].path);
   }
 }
 
@@ -2345,7 +2449,7 @@ void HomeActivity::onSettingsOpen() { activityManager.goToSettings(); }
 
 void HomeActivity::onFileTransferOpen() { activityManager.goToFileTransfer(); }
 
-void HomeActivity::onOpdsBrowserOpen() { activityManager.goToBrowser(); }
+void HomeActivity::onPluginsOpen() { activityManager.goToPlugins(); }
 
 void HomeActivity::onReadingStatsOpen() {
   if (!SETTINGS.shouldTrackReadingStats()) return;
@@ -2400,6 +2504,11 @@ void HomeActivity::onReadingStatsOpen() {
 }
 
 void HomeActivity::onSavedItemsOpen() {
-  startActivityForResult(std::make_unique<SavedItemsHomeActivity>(renderer, mappedInput),
-                         [this](const ActivityResult&) { requestUpdate(); });
+  auto savedItems = makeUniqueNoThrow<SavedItemsHomeActivity>(renderer, mappedInput);
+  if (!savedItems) {
+    LOG_ERR("HOME", "OOM: saved items activity (%u bytes)", static_cast<unsigned>(sizeof(SavedItemsHomeActivity)));
+    requestUpdate();
+    return;
+  }
+  startActivityForResult(std::move(savedItems), [this](const ActivityResult&) { requestUpdate(); });
 }

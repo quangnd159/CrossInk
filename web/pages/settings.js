@@ -275,7 +275,7 @@ let allSettings = [];
     });
 
     if (Object.prototype.hasOwnProperty.call(changes, 'koMatchMethod') &&
-        !confirm('Change Document Matching? Books get new ids, so the next sync checks every book again. ' +
+        !await showWebConfirm('Change Document Matching? Books get new ids, so the next sync checks every book again. ' +
                  'Progress already uploaded stays under the old ids until you merge books in the web app.')) {
       delete changes.koMatchMethod;
       setControlValue('koMatchMethod', originalValues.koMatchMethod);
@@ -328,8 +328,8 @@ let allSettings = [];
       }).join('') + '</select>';
   }
 
-  function statusBarRow(label, control) {
-    return '<div class="setting-row"><span class="setting-name">' + escapeHtml(label) +
+  function statusBarRow(label, control, rowId) {
+    return '<div class="setting-row"' + (rowId ? ' id="' + rowId + '"' : '') + '><span class="setting-name">' + escapeHtml(label) +
       '</span><span class="setting-control">' + control + '</span></div>';
   }
 
@@ -358,6 +358,12 @@ let allSettings = [];
         field[2].map(function(label, index) { return { value: index, label: label }; }),
         Number(bar[field[0]]), 'statusBarChanged()'));
     }
+    html += statusBarRow(labels.centered, statusBarSelect('bar-' + position + '-centered',
+      statusBars.hideOptions.map(function(label, index) { return { value: index, label: label }; }),
+      bar.centered ? 1 : 0, 'statusBarChanged()'));
+    html += statusBarRow(labels.separator, statusBarSelect('bar-' + position + '-separator',
+      statusBars.separators.map(function(glyph, index) { return { value: index, label: glyph }; }),
+      Number(bar.separator), 'statusBarChanged()'), 'bar-' + position + '-separator-row');
     html += '<div class="status-bar-preview" id="bar-' + position + '-preview"></div></div>';
     return html;
   }
@@ -391,12 +397,16 @@ let allSettings = [];
       percentageFormat: Number(document.getElementById('bar-' + position + '-percentageFormat').value),
       progressBar: Number(document.getElementById('bar-' + position + '-progressBar').value),
       thickness: Number(document.getElementById('bar-' + position + '-thickness').value),
-      hidden: document.getElementById('bar-' + position + '-hidden').value === '1'
+      hidden: document.getElementById('bar-' + position + '-hidden').value === '1',
+      centered: document.getElementById('bar-' + position + '-centered').value === '1',
+      separator: Number(document.getElementById('bar-' + position + '-separator').value)
     };
   }
 
   function updateStatusBarPreview(position) {
     const bar = readStatusBarForm(position);
+    // The separator only applies to a centered bar.
+    document.getElementById('bar-' + position + '-separator-row').style.display = bar.centered ? '' : 'none';
     if (bar.hidden) {
       document.getElementById('bar-' + position + '-preview').innerHTML = '';
       return;
@@ -404,12 +414,20 @@ let allSettings = [];
     const battery = ['\u25AD 85%', '\u25AD', '85%'][bar.battery] || '85%';
     const examples = ['', '10:30', battery, '2h 15m', '12m', '4/12', '27',
       (64.12).toFixed(bar.percentageFormat) + '%', 'Book title', 'Chapter title', statusBars.datePreview,
-      (35.25).toFixed(bar.percentageFormat) + '%'];
+      (35.25).toFixed(bar.percentageFormat) + '%', statusBars.wpmPreview, statusBars.bookWpmPreview];
     const slot = function(index) { return escapeHtml(examples[bar.slots[index]] || ''); };
-    const right = [4, 5, 6].map(slot).filter(Boolean).join(' &nbsp; ');
     const progressValue = bar.progressBar === 0 ? 64 : 35;
     const progress = bar.progressBar === 2 ? '' : '<div class="status-bar-preview-progress" style="height:' +
       ((bar.thickness + 1) * 2) + 'px"><span style="width:' + progressValue + '%"></span></div>';
+    if (bar.centered) {
+      const joined = [0, 1, 2, 3, 4, 5, 6].map(slot).filter(Boolean)
+        .join(' ' + escapeHtml(statusBars.separators[bar.separator] || '') + ' ');
+      document.getElementById('bar-' + position + '-preview').innerHTML =
+        (position === 'top' ? progress : '') + '<div class="status-bar-preview-items status-bar-preview-centered">' +
+        '<span>' + joined + '</span></div>' + (position === 'bottom' ? progress : '');
+      return;
+    }
+    const right = [4, 5, 6].map(slot).filter(Boolean).join(' &nbsp; ');
     document.getElementById('bar-' + position + '-preview').innerHTML =
       (position === 'top' ? progress : '') + '<div class="status-bar-preview-items"><span>' +
       [slot(0), slot(1), slot(2)].filter(Boolean).join(' &nbsp; ') + '</span><span>' + slot(3) +
@@ -566,7 +584,7 @@ let allSettings = [];
   }
 
   async function deleteWifiNetwork(idx) {
-    if (!confirm('Delete this Wi-Fi network?')) return;
+    if (!await showWebConfirm('Delete this Wi-Fi network?')) return;
     try {
       const resp = await fetch('/api/wifi/delete', {
         method: 'POST',
@@ -652,20 +670,25 @@ let allSettings = [];
         '<span class="setting-name">Filename</span>' +
         '<span class="setting-control"><select id="opds-filename-' + id + '">' +
           '<option value="author_title"' + ((srv.filenameFormat || 'author_title') === 'author_title' ? ' selected' : '') + '>Author - Title</option>' +
-          '<option value="server_filename"' + (srv.filenameFormat === 'server_filename' ? ' selected' : '') + '>Server filename</option>' +
           '<option value="title_author"' + (srv.filenameFormat === 'title_author' ? ' selected' : '') + '>Title - Author</option>' +
         '</select></span>' +
       '</div>' +
       '<div class="setting-row">' +
+        '<label class="setting-name" for="opds-server-filename-' + id + '">Use Server Filename</label>' +
+        '<span class="setting-control"><label class="toggle-switch">' +
+          '<input type="checkbox" id="opds-server-filename-' + id + '"' + (srv.useServerFilename ? ' checked' : '') + '>' +
+          '<span class="toggle-slider"></span></label></span>' +
+      '</div>' +
+      '<div class="setting-row">' +
         '<label class="setting-name" for="opds-folder-mode-' + id + '">Download Folder</label>' +
         '<span class="setting-control"><select id="opds-folder-mode-' + id + '" onchange="updateOpdsDestinations()">' +
-          '<option value="default"' + (opdsFolderMode(srv.downloadFolder) === 'default' ? ' selected' : '') + '>Use default</option>' +
-          '<option value="root"' + (opdsFolderMode(srv.downloadFolder) === 'root' ? ' selected' : '') + '>SD root</option>' +
-          '<option value="custom"' + (opdsFolderMode(srv.downloadFolder) === 'custom' ? ' selected' : '') + '>Custom folder</option>' +
+          '<option value="default"' + (opdsFolderMode(srv.downloadFolder) === 'default' ? ' selected' : '') + '>Use Default</option>' +
+          '<option value="root"' + (opdsFolderMode(srv.downloadFolder) === 'root' ? ' selected' : '') + '>SD Root</option>' +
+          '<option value="custom"' + (opdsFolderMode(srv.downloadFolder) === 'custom' ? ' selected' : '') + '>Custom Folder</option>' +
         '</select></span>' +
       '</div>' +
       '<div class="setting-row" id="opds-folder-path-' + id + '"' + (opdsFolderMode(srv.downloadFolder) !== 'custom' ? ' hidden' : '') + '>' +
-        '<label class="setting-name" for="opds-folder-' + id + '">Folder path</label>' +
+        '<label class="setting-name" for="opds-folder-' + id + '">Folder Path</label>' +
         '<span class="setting-control"><input type="text" id="opds-folder-' + id + '" maxlength="63" placeholder="/Books/Calibre" value="' + escapeHtml(srv.downloadFolder && srv.downloadFolder !== '/' ? srv.downloadFolder : '') + '" oninput="updateOpdsDestinations()"></span>' +
       '</div>' +
       '<p class="opds-destination" id="opds-destination-' + id + '" aria-live="polite"></p>' +
@@ -679,10 +702,10 @@ let allSettings = [];
   function renderOpdsSection() {
     const container = document.getElementById('opds-container');
     let html = '<div class="card"><h2>OPDS Servers</h2>' +
-      '<div class="setting-row"><label class="setting-name" for="setting-opdsDownloadFolder">Default download folder</label>' +
+      '<div class="setting-row"><label class="setting-name" for="setting-opdsDownloadFolder">Default Download Folder</label>' +
       '<span class="setting-control"><input type="text" id="setting-opdsDownloadFolder" maxlength="63" value="' + escapeHtml(originalValues.opdsDownloadFolder || '') + '"></span></div>' +
-      '<div class="opds-actions"><button class="btn-small" onclick="saveOpdsDefaultFolder()">Save default</button></div>' +
-      '<p class="opds-folder-hint">Used by servers set to Use default. Blank means SD root.</p>';
+      '<div class="opds-actions"><button class="btn-small" onclick="saveOpdsDefaultFolder()">Save Default</button></div>' +
+      '<p class="opds-folder-hint">Used by servers set to Use Default. Blank means SD root.</p>';
 
     if (opdsServers.length === 0) {
       html += '<p style="color:var(--label-color);text-align:center;">No OPDS servers configured</p>';
@@ -727,11 +750,12 @@ let allSettings = [];
       url: document.getElementById('opds-url-' + id).value,
       username: document.getElementById('opds-user-' + id).value,
       filenameFormat: document.getElementById('opds-filename-' + id).value,
+      useServerFilename: document.getElementById('opds-server-filename-' + id).checked,
     };
     const mode = document.getElementById('opds-folder-mode-' + id).value;
     const folder = document.getElementById('opds-folder-' + id).value.trim();
     if (mode === 'custom' && !folder) {
-      showMessage('Enter a folder path, or choose Use default.', true);
+      showMessage('Enter a folder path, or choose Use Default.', true);
       return;
     }
     data.downloadFolder = mode === 'default' ? '' : mode === 'root' ? '/' : folder;
@@ -756,7 +780,7 @@ let allSettings = [];
   }
 
   async function deleteOpdsServer(idx) {
-    if (!confirm('Delete this OPDS server?')) return;
+    if (!await showWebConfirm('Delete this OPDS server?')) return;
     try {
       const resp = await fetch('/api/opds/delete', {
         method: 'POST',
@@ -780,3 +804,5 @@ let allSettings = [];
     await loadWifiNetworks();
     await loadOpdsServers();
   })();
+
+loadPlugins("settings");

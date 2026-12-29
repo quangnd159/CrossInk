@@ -1,8 +1,9 @@
 #include <AssetCompanionStore.h>
 #include <AssetDownloadService.h>
-#include <DownloadFileSwap.h>
+#include <FilePublication.h>
 #include <HttpDownloader.h>
 #include <I18n.h>
+#include <Logging.h>
 #include <mbedtls/sha256.h>
 
 #include <cassert>
@@ -12,13 +13,16 @@
 using namespace AssetDownloadService;
 std::string response;
 std::function<void()> beforeValidation;
+std::function<void()> duringCompanions;
 int downloads = 0;
 bool cancelledTransfer = false;
+HttpDownloader::DownloadError transferResult = HttpDownloader::OK;
 int companionPreparations = 0;
 Result companionResult = Result::Ok;
-Result AssetCompanionStore::prepare(const AssetCatalog::Catalog&, const AssetCatalog::Entry&, const Endpoints&,
+Result AssetCompanionStore::prepare(const AssetCatalog::Metadata&, const AssetCatalog::Entry&, const Endpoints&,
                                     const Callbacks&) {
   ++companionPreparations;
+  if (duringCompanions) duringCompanions();
   assert(downloads == 0 || companionResult == Result::Ok);
   return companionResult;
 }
@@ -30,11 +34,14 @@ HttpDownloader::DownloadError HttpDownloader::downloadToFile(const std::string& 
   assert(options.transport == Transport::ESP_HTTP);
   assert(options.stageAsPart && !options.preservePartial && !options.resumePartial);
   assert(options.checkFreeSpace && options.requireBackupCleanup);
+  assert(options.httpReceiveBufferSize == 1024);
   assert(options.bufferSize == 1024 && options.maxBytes == 262144 && options.maxRedirects == 2);
   assert(options.allowUrl(url, options.urlContext));
   if (options.shouldCancel && options.shouldCancel()) return ABORTED;
+  if (transferResult != OK) return transferResult;
   if (response.size() != options.expectedBytes || response.size() > options.maxBytes) return HTTP_ERROR;
-  const auto partial = destination + ".part";
+  std::string partial;
+  if (!FilePublication::stagePath(destination, "http-download", partial)) return FILE_ERROR;
   files[partial] = response;
   if (progress) progress(response.size(), response.size());
   if (cancelledTransfer) {
@@ -46,7 +53,9 @@ HttpDownloader::DownloadError HttpDownloader::downloadToFile(const std::string& 
     files.erase(partial);
     return FILE_ERROR;
   }
-  return DownloadFileSwap::publish(destination, options.requireBackupCleanup) ? OK : FILE_ERROR;
+  return FilePublication::publish(partial.c_str(), destination.c_str(), true, options.requireBackupCleanup)
+             ? OK
+             : FILE_ERROR;
 }
 std::string digest(const std::string& bytes) {
   unsigned char result[32];
@@ -57,6 +66,7 @@ std::string digest(const std::string& bytes) {
 }
 const std::string yaml = "_language_code: \"DE\"\n_language_name: \"Deutsch\"\nSTR_TEST: \"Hallo\"\n";
 void reset() {
+  assetLogs.clear();
   files.clear();
   directories.clear();
   openReaders.clear();
@@ -70,7 +80,9 @@ void reset() {
   downloads = 0;
   response = yaml;
   beforeValidation = {};
+  duringCompanions = {};
   cancelledTransfer = false;
+  transferResult = HttpDownloader::OK;
   companionPreparations = 0;
   companionResult = Result::Ok;
 }
@@ -98,10 +110,78 @@ void pinResponse(AssetCatalog::Entry& entry, const std::string& bytes) {
   entry.bytes = bytes.size();
   std::strcpy(entry.sha256, digest(bytes).c_str());
 }
+void selectedAssetTests(const Endpoints& endpoints) {
+  for (const auto kind : {AssetCatalog::Kind::Translation, AssetCatalog::Kind::Hyphenation}) {
+    reset();
+    AssetCatalog::Selection selected;
+    {
+      auto full = std::make_unique<AssetCatalog::Catalog>(catalog(kind));
+      static_cast<AssetCatalog::Metadata&>(selected) = *full;
+      selected.entry = full->entries[0];
+    }  // License/payload requests must work after releasing the parsed catalog.
+    assert(download(selected, selected.entry, endpoints, false) == Result::Ok);
+    Source source;
+    assert(discover(kind, selected.entry, source) == Result::Ok && source.status == Status::Current);
+    assert(companionPreparations == 1 && downloads == 1);
+    // A failed transfer and retry also retain a usable, independent selection.
+    transferResult = HttpDownloader::HTTP_ERROR;
+    assert(download(selected, selected.entry, endpoints, false) == Result::Network);
+    transferResult = HttpDownloader::OK;
+    assert(download(selected, selected.entry, endpoints, false) == Result::Ok);
+  }
+}
+void companionIdentityTests(const Endpoints& endpoints) {
+  for (const auto kind : {AssetCatalog::Kind::Translation, AssetCatalog::Kind::Hyphenation}) {
+    reset();
+    auto cat = catalog(kind);
+    const std::string destination = kind == AssetCatalog::Kind::Translation ? "/.crossink/languages/DE.yaml"
+                                                                            : "/.crossink/hyphenation/hyph-de.cphyph";
+    const auto original = yaml + "# original source\n";
+    const auto changed = yaml + "# changed while licenses download\n";
+    put(destination, original);
+    duringCompanions = [&] { put(destination, changed); };
+    // Recreating payload scratch must retain the pre-license approval identity.
+    assert(download(cat, cat.entries[0], endpoints, true) == Result::Collision);
+    assert(files.at(destination) == changed);
+    assert(!files.count(destination + ".part"));
+    duringCompanions = {};
+    assert(download(cat, cat.entries[0], endpoints, true) == Result::Ok);
+    assert(files.at(destination) == yaml);
+  }
+}
+void missingSourceTests(const Endpoints& endpoints) {
+  for (const auto kind : {AssetCatalog::Kind::Translation, AssetCatalog::Kind::Hyphenation}) {
+    for (const bool misplaced : {false, true}) {
+      reset();
+      auto cat = catalog(kind);
+      const bool translation = kind == AssetCatalog::Kind::Translation;
+      const std::string suffix = translation ? "/languages/DE.yaml" : "/hyphenation/hyph-de.cphyph";
+      const std::string legacy = "/.crosspoint" + suffix;
+      const std::string destination = "/.crossink" + suffix;
+      if (misplaced) put(legacy, yaml);
+      const auto original = files;
+      Source source;
+      assert(discover(kind, cat.entries[0], source) == Result::Ok && source.status == Status::Missing);
+
+      // A failed online fallback must preserve misplaced files and publish no
+      // source. A later retry must remain possible after releasing its guard.
+      transferResult = HttpDownloader::HTTP_ERROR;
+      assert(download(cat, cat.entries[0], endpoints, false) == Result::Network);
+      assert(files == original && downloads == 1);
+      assert(discover(kind, cat.entries[0], source) == Result::Ok && source.status == Status::Missing);
+      transferResult = HttpDownloader::OK;
+      assert(download(cat, cat.entries[0], endpoints, false) == Result::Ok && downloads == 2);
+      assert(files.at(destination) == yaml && files.size() == original.size() + 1);
+      if (misplaced) assert(files.at(legacy) == yaml);
+      assert(discover(kind, cat.entries[0], source) == Result::Ok && source.status == Status::Current);
+      for (const auto& reader : openReaders) assert(reader.second == 0);
+    }
+  }
+}
 void fillSources(size_t count) {
   for (size_t i = 0; i < count; ++i) {
     const auto code = "X" + std::to_string(i);
-    put("/.crosspoint/languages/" + code + ".yaml", namedYaml(code, "Test"));
+    put("/.crossink/languages/" + code + ".yaml", namedYaml(code, "Test"));
   }
 }
 size_t discoveredTextBytes() {
@@ -122,14 +202,14 @@ void fillTextBudget(size_t target) {
     std::snprintf(code, sizeof(code), "X%02u", unsigned(i));
     std::snprintf(filename, sizeof(filename), "x%02u.yaml", unsigned(i));
     const size_t length = names / rows + (i < names % rows ? 1 : 0);
-    put(std::string("/.crosspoint/languages/") + filename, namedYaml(code, std::string(length, 'N')));
+    put(std::string("/.crossink/languages/") + filename, namedYaml(code, std::string(length, 'N')));
   }
   assert(discoveredTextBytes() == target);
 }
 void capacityTests(const Endpoints& endpoints) {
   auto cat = catalog();
   auto& entry = cat.entries[0];
-  const std::string destination = "/.crosspoint/languages/DE.yaml";
+  const std::string destination = "/.crossink/languages/DE.yaml";
   reset();
   fillSources(64);
   assert(discoveredTextBytes() < I18n::Catalog::TEXT_BYTES);
@@ -148,17 +228,17 @@ void capacityTests(const Endpoints& endpoints) {
 
   reset();
   fillSources(63);
-  beforeValidation = [] { put("/.crosspoint/languages/late.yaml", namedYaml("Late", "Late")); };
+  beforeValidation = [] { put("/.crossink/languages/late.yaml", namedYaml("Late", "Late")); };
   assert(download(cat, entry, endpoints, false) == Result::Invalid);
   assert(files.size() == 64 && !files.count(destination));
 
   reset();
   fillSources(63);
-  put("/.crosspoint/languages/ignored.YAML", namedYaml("Hidden", "Hidden"));
-  put("/.crosspoint/languages/ignored.yaml.old", namedYaml("Backup", "Backup"));
-  put("/.crosspoint/languages/ignored.yaml.part", "not a source");
-  put("/.crosspoint/languages/" + std::string(122, 'x') + ".yaml", namedYaml("Long", "Long"));
-  directories.insert("/.crosspoint/languages/directory.yaml");
+  put("/.crossink/languages/ignored.YAML", namedYaml("Hidden", "Hidden"));
+  put("/.crossink/languages/ignored.yaml.old", namedYaml("Backup", "Backup"));
+  put("/.crossink/languages/ignored.yaml.part", "not a source");
+  put("/.crossink/languages/" + std::string(122, 'x') + ".yaml", namedYaml("Long", "Long"));
+  directories.insert("/.crossink/languages/directory.yaml");
   assert(download(cat, entry, endpoints, false) == Result::Ok);
   assert(discoveredTextBytes() < I18n::Catalog::TEXT_BYTES);
 
@@ -190,7 +270,7 @@ void capacityTests(const Endpoints& endpoints) {
 
   reset();
   cat = catalog();
-  put("/.crosspoint/languages/mine.yaml", namedYaml("DE", "Deutsch"));
+  put("/.crossink/languages/mine.yaml", namedYaml("DE", "Deutsch"));
   const size_t existingBytes = discoveredTextBytes();
   assert(download(cat, entry, endpoints, true) == Result::Ok);
   assert(discoveredTextBytes() == existingBytes && !files.count(destination));
@@ -231,8 +311,8 @@ void cleanupRetryTests(const Endpoints& endpoints) {
     reset();
     const auto cat = catalog();
     const auto& entry = cat.entries[0];
-    const std::string destination = std::string("/.crosspoint/languages/") + filename;
-    const auto backup = destination + ".old";
+    const std::string destination = std::string("/.crossink/languages/") + filename;
+    const std::string backup = FilePublication::BACKUP;
     const auto old = yaml + "# old\n";
     put(destination, old);
     failRemove.insert(backup);
@@ -261,7 +341,7 @@ void cleanupRetryTests(const Endpoints& endpoints) {
 void companionGateTests(const Endpoints& endpoints) {
   auto cat = catalog();
   const auto& entry = cat.entries[0];
-  const std::string destination = "/.crosspoint/languages/DE.yaml";
+  const std::string destination = "/.crossink/languages/DE.yaml";
   for (const auto failure : {Result::Cancelled, Result::Io, Result::Invalid, Result::Memory, Result::Network}) {
     reset();
     put(destination, yaml + "# previous source\n");
@@ -278,7 +358,103 @@ void companionGateTests(const Endpoints& endpoints) {
   assert(std::strcmp(I18n::getInstance().getCode(), "EN") == 0 && I18n::getInstance().getGeneration() == 0);
 }
 
+void sourceDiagnosticsTests() {
+  const auto logged = [](std::string_view expected) {
+    for (const auto& line : assetLogs)
+      if (line.find(expected) != std::string::npos) return true;
+    return false;
+  };
+  auto cat = catalog();
+  auto& entry = cat.entries[0];
+  std::strcpy(entry.code, "FR");
+  Source source;
+  reset();
+  // Published-style Vietnamese metadata must not block downloading French.
+  const std::string vietnamese =
+      "_firmware_version: \"1.6.1-local\"\n_template_source_commit: \"61cc10a49ddffbcef3e9714038076d6d999e5785\"\n"
+      "_template_source_sha256: \"39d64221d9bcb1a4d05a08dd12ea19ac8ef579b1e83c001e5c58537d15787322\"\n"
+      "_template_keyset_sha256: \"29477e8b762a813886821526dc8c4146dbc112c09c1084688b43c68c87b40944\"\n" +
+      namedYaml("VI", "Tiếng Việt");
+  put("/.crossink/languages/VI.yaml", vietnamese);
+  assert(discover(cat.kind, entry, source) == Result::Ok && source.status == Status::Missing);
+  assert(logged("SD metadata accepted: path=/.crossink/languages/VI.yaml code=VI selected=FR"));
+  assert(logged("SD check complete: code=FR"));
+  for (const auto& broken :
+       {std::string("_language_code: \"VI\"\n_language_name: unquoted\n"), std::string("\xef\xbb\xbf") + vietnamese}) {
+    reset();
+    put("/.crossink/languages/VI.yaml", broken);
+    const auto before = files;
+    assert(discover(cat.kind, entry, source) == Result::Invalid && files == before && downloads == 0);
+    assert(logged("SD metadata rejected: path=/.crossink/languages/VI.yaml"));
+    assert(logged("SD metadata details: selected=FR"));
+    assert(logged(broken[0] == '_' ? "line=2" : "line=1"));
+    assert(logged(broken[0] == '_' ? "invalid YAML syntax" : "UTF-8 BOM is not supported"));
+  }
+  reset();
+  put("/.crossink/languages/VI.yaml", vietnamese);
+  failRead = true;
+  assert(discover(cat.kind, entry, source) == Result::Io);
+  assert(logged("reason=source read failed"));
+  reset();
+  // Long supported filenames must not push the rejection reason out of the
+  // firmware's bounded log entry (the filename itself is logged separately).
+  const auto longPath = "/.crossink/languages/" + std::string(120, 'v') + ".yaml";
+  put(longPath, "_language_code: \"VI\"\n_language_name: unquoted\n");
+  assert(discover(cat.kind, entry, source) == Result::Invalid);
+  assert(logged("SD metadata rejected: path=" + longPath));
+  assert(logged("reason=invalid YAML syntax: expected key: \"value\" line=2 offset=46"));
+  reset();
+  const auto rejectedName = std::string(154, 'v') + ".yaml";
+  put("/.crossink/languages/" + rejectedName, vietnamese);
+  assert(discover(cat.kind, entry, source) == Result::Invalid);
+  assert(logged("SD filename rejected: name=" + rejectedName));
+  assert(logged("SD filename reason=filename too long length=159"));
+  reset();
+}
+
+void macMetadataTests() {
+  const Endpoints endpoints{"https://assets.example.invalid/base/", ""};
+  const std::string appleDouble = std::string("\x00\x05\x16\x07", 4) + std::string(4092, '\0');
+  auto cat = catalog();
+  auto& entry = cat.entries[0];
+  std::strcpy(entry.code, "FR");
+  const auto french = namedYaml("FR", "Français");
+  Source source;
+  reset();
+  put("/.crossink/languages/VI.yaml", namedYaml("VI", "Tiếng Việt"));
+  put("/.crossink/languages/._VI.yaml", appleDouble);
+  put("/.crossink/languages/._FR.yaml.old", appleDouble);
+  const auto before = files;
+  assert(discover(cat.kind, entry, source) == Result::Ok && source.status == Status::Missing);
+  assert(files == before && downloads == 0);
+  pinResponse(entry, french);
+  assert(download(cat, entry, endpoints, false) == Result::Ok && downloads == 1);
+  assert(files.at("/.crossink/languages/FR.yaml") == french && files.size() == before.size() + 1);
+  for (const auto& file : before) assert(files.at(file.first) == file.second);
+
+  // An entire SD source catalog with Finder companions must retain capacity
+  // for one more real language. Sidecars are excluded by both preflight and
+  // the real I18n discovery used for the publication capacity projection.
+  reset();
+  fillSources(I18n::Catalog::MAX_SOURCE_FILES - 1);
+  const auto payloads = files;
+  for (const auto& file : payloads) {
+    const auto slash = file.first.find_last_of('/');
+    put(file.first.substr(0, slash + 1) + "._" + file.first.substr(slash + 1), appleDouble);
+  }
+  I18n::Catalog visible;
+  assert(I18n::getInstance().discover(visible) == language_cache::Result::Ok);
+  pinResponse(entry, french);
+  assert(download(cat, entry, endpoints, false) == Result::Ok && downloads == 1);
+  assert(files.at("/.crossink/languages/FR.yaml") == french);
+  reset();
+}
+
 int main() {
+  companionIdentityTests(Endpoints{"https://assets.example.invalid/", ""});
+  selectedAssetTests(Endpoints{"https://assets.example/", ""});
+  macMetadataTests();
+  sourceDiagnosticsTests();
   assert(digest("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
   Endpoints endpoints{"https://assets.example.invalid/base/", "https://cdn.example.invalid/approved/"};
   assert(allowUrl("https://assets.example.invalid/base/snapshots/file.yaml", &endpoints));
@@ -314,72 +490,72 @@ int main() {
   };
   assert(download(cat, entry, endpoints, false, phaseCallbacks) == Result::Ok && phases.verified);
   assert(phases.payloadStarted);
-  assert(files.at("/.crosspoint/languages/DE.yaml") == yaml && !files.count("/.crosspoint/languages/DE.yaml.old"));
+  assert(files.at("/.crossink/languages/DE.yaml") == yaml && !files.count("/.crossink/languages/DE.yaml.old"));
   assert(discover(cat.kind, entry, source) == Result::Ok && source.status == Status::Current);
   assert(!source.recoveryPending);
   assert(source.sha256 == digest(yaml));
   reset();
-  put("/.crosspoint/languages/mine.yaml", yaml);
+  put("/.crossink/languages/mine.yaml", yaml);
   assert(discover(cat.kind, entry, source) == Result::Ok &&
-         std::string(source.path) == "/.crosspoint/languages/mine.yaml");
-  files["/.crosspoint/languages/mine.yaml"] += "# edited\n";
+         std::string(source.path) == "/.crossink/languages/mine.yaml");
+  files["/.crossink/languages/mine.yaml"] += "# edited\n";
   assert(discover(cat.kind, entry, source) == Result::Ok && source.status == Status::Different);
   phases.payloadStarted = false;
   assert(download(cat, entry, endpoints, false, phaseCallbacks) == Result::OverwriteRequired && downloads == 0);
   assert(!phases.payloadStarted);
-  assert(download(cat, entry, endpoints, true) == Result::Ok && !files.count("/.crosspoint/languages/DE.yaml"));
-  assert(files.at("/.crosspoint/languages/mine.yaml") == yaml);
+  assert(download(cat, entry, endpoints, true) == Result::Ok && !files.count("/.crossink/languages/DE.yaml"));
+  assert(files.at("/.crossink/languages/mine.yaml") == yaml);
   reset();
-  put("/.crosspoint/languages/DE.yaml", yaml + "# old\n");
-  std::strcpy(entry.previous, digest(files.at("/.crosspoint/languages/DE.yaml")).c_str());
+  put("/.crossink/languages/DE.yaml", yaml + "# old\n");
+  std::strcpy(entry.previous, digest(files.at("/.crossink/languages/DE.yaml")).c_str());
   assert(discover(cat.kind, entry, source) == Result::Ok && source.status == Status::Previous);
   assert(download(cat, entry, endpoints, false) == Result::Ok);
   reset();
-  put("/.crosspoint/languages/DE.yaml", yaml);
-  put("/.crosspoint/languages/copy.yaml", yaml);
+  put("/.crossink/languages/DE.yaml", yaml);
+  put("/.crossink/languages/copy.yaml", yaml);
   assert(discover(cat.kind, entry, source) == Result::Collision);
   assert(download(cat, entry, endpoints, true) == Result::Collision && downloads == 0);
   reset();
-  put("/.crosspoint/languages/de.YAML", yaml);
+  put("/.crossink/languages/de.YAML", yaml);
   assert(discover(cat.kind, entry, source) == Result::Collision);
   reset();
-  put("/.crosspoint/languages/DE.yaml", "_language_code: \"FR\"\n_language_name: \"Francais\"\nSTR_TEST: \"Salut\"\n");
+  put("/.crossink/languages/DE.yaml", "_language_code: \"FR\"\n_language_name: \"Francais\"\nSTR_TEST: \"Salut\"\n");
   assert(discover(cat.kind, entry, source) == Result::Collision);
   reset();
-  put("/.crosspoint/languages/mine.yaml.old", yaml + "# old\n");
+  put("/.crossink/languages/mine.yaml.old", yaml + "# old\n");
   assert(discover(cat.kind, entry, source) == Result::Ok && source.status == Status::Missing);
   assert(source.recoveryPending);
-  assert(files.count("/.crosspoint/languages/mine.yaml.old") && !files.count("/.crosspoint/languages/mine.yaml"));
-  assert(download(cat, entry, endpoints, false) == Result::Ok && files.at("/.crosspoint/languages/mine.yaml") == yaml);
+  assert(files.count("/.crossink/languages/mine.yaml.old") && !files.count("/.crossink/languages/mine.yaml"));
+  assert(download(cat, entry, endpoints, false) == Result::Ok && files.at("/.crossink/languages/mine.yaml") == yaml);
   reset();
-  put("/.crosspoint/languages/DE.yaml", yaml);
-  put("/.crosspoint/languages/DE.yaml.old", "backup");
-  failRemove.insert("/.crosspoint/languages/DE.yaml.old");
-  assert(download(cat, entry, endpoints, true) == Result::Io && downloads == 0 &&
-         files.at("/.crosspoint/languages/DE.yaml") == yaml);
+  put("/.crossink/languages/DE.yaml", yaml);
+  put("/.crossink/languages/DE.yaml.old", "backup");
+  failRemove.insert("/.crossink/languages/DE.yaml.old");
+  assert(download(cat, entry, endpoints, true) == Result::Ok && downloads == 1 &&
+         files.at("/.crossink/languages/DE.yaml.old") == "backup");
   reset();
-  put("/.crosspoint/languages/DE.yaml", yaml + "# original\n");
+  put("/.crossink/languages/DE.yaml", yaml + "# original\n");
   response[response.size() - 2] = 'X';
   assert(download(cat, entry, endpoints, true) == Result::Invalid &&
-         files.at("/.crosspoint/languages/DE.yaml") == yaml + "# original\n");
+         files.at("/.crossink/languages/DE.yaml") == yaml + "# original\n");
   reset();
   sourceValid = false;
-  assert(download(cat, entry, endpoints, false) == Result::Invalid && !files.count("/.crosspoint/languages/DE.yaml"));
+  assert(download(cat, entry, endpoints, false) == Result::Invalid && !files.count("/.crossink/languages/DE.yaml"));
   reset();
-  put("/.crosspoint/languages/DE.yaml", yaml);
-  beforeValidation = [] { files["/.crosspoint/languages/DE.yaml"] += "# concurrent edit\n"; };
+  put("/.crossink/languages/DE.yaml", yaml);
+  beforeValidation = [] { files["/.crossink/languages/DE.yaml"] += "# concurrent edit\n"; };
   assert(download(cat, entry, endpoints, true) == Result::Collision &&
-         files.at("/.crosspoint/languages/DE.yaml") == yaml + "# concurrent edit\n");
+         files.at("/.crossink/languages/DE.yaml") == yaml + "# concurrent edit\n");
   reset();
-  put("/.crosspoint/languages/DE.yaml", yaml);
+  put("/.crossink/languages/DE.yaml", yaml);
   failClose = true;
   assert(discover(cat.kind, entry, source) == Result::Io);
   reset();
-  put("/.crosspoint/languages/DE.yaml", yaml);
+  put("/.crossink/languages/DE.yaml", yaml);
   failRead = true;
   assert(discover(cat.kind, entry, source) == Result::Io);
   reset();
-  directories.insert("/.crosspoint/languages");
+  directories.insert("/.crossink/languages");
   failIteration = true;
   assert(discover(cat.kind, entry, source) == Result::Io);
   reset();
@@ -390,25 +566,29 @@ int main() {
   cancelledTransfer = true;
   assert(download(cat, entry, endpoints, false) == Result::Cancelled);
   reset();
-  put("/.crosspoint/languages/DE.yaml", yaml + "# old\n");
-  failRename.insert("/.crosspoint/languages/DE.yaml.part");
+  put("/.crossink/languages/DE.yaml", yaml + "# old\n");
+  failRename.insert("/.crosspoint/xfer/http-download/.crossink/languages/DE.yaml");
   assert(download(cat, entry, endpoints, true) == Result::Io &&
-         files.at("/.crosspoint/languages/DE.yaml") == yaml + "# old\n");
+         files.at("/.crossink/languages/DE.yaml") == yaml + "# old\n");
   reset();
-  put("/.crosspoint/languages/DE.yaml", yaml + "# old\n");
-  failRemove.insert("/.crosspoint/languages/DE.yaml.old");
-  assert(download(cat, entry, endpoints, true) == Result::Io && files.at("/.crosspoint/languages/DE.yaml") == yaml);
+  put("/.crossink/languages/DE.yaml", yaml + "# old\n");
+  failRemove.insert(FilePublication::BACKUP);
+  assert(download(cat, entry, endpoints, true) == Result::Io && files.at("/.crossink/languages/DE.yaml") == yaml);
   reset();
   cat = catalog(AssetCatalog::Kind::Hyphenation);
+  put("/.crosspoint/hyphenation/hyph-de.cphyph", "CrossPoint pack");
+  assert(discover(cat.kind, entry, source) == Result::Ok && source.status == Status::Missing);
   response = "CPHY\1de";
   entry.bytes = response.size();
   std::strcpy(entry.sha256, digest(response).c_str());
   assert(download(cat, entry, endpoints, false) == Result::Ok &&
-         files.at("/.crosspoint/hyphenation/hyph-de.cphyph") == response);
-  put("/.crosspoint/hyphenation/other.cphyph", response);
+         files.at("/.crossink/hyphenation/hyph-de.cphyph") == response);
+  assert(files.at("/.crosspoint/hyphenation/hyph-de.cphyph") == "CrossPoint pack");
+  put("/.crossink/hyphenation/other.cphyph", response);
   assert(discover(cat.kind, entry, source) == Result::Collision);
   for (const auto& reader : openReaders) assert(reader.second == 0);
   capacityTests(endpoints);
+  missingSourceTests(endpoints);
   cleanupRetryTests(endpoints);
   companionGateTests(endpoints);
   std::cout << "Asset download tests passed (real SHA-256, storage fault injection, transport contract stub)\n";

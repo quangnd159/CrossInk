@@ -53,6 +53,162 @@ std::string fixture(const char* name) {
   return std::string(std::istreambuf_iterator<char>(file), {});
 }
 
+TEST(AssetCatalog, SelectedAssetKeepsContractsAfterCatalogRelease) {
+  auto full = std::make_unique<Catalog>();
+  Selection selected;
+  {
+    Parser parser(*full, translationOptions());
+    const auto json = catalog(entry("fr", true), true);
+    ASSERT_TRUE(parser.feed(json.data(), json.size()));
+    ASSERT_TRUE(parser.finish());
+    static_cast<Metadata&>(selected) = *full;
+    selected.entry = full->entries[0];
+  }
+  full.reset();
+  EXPECT_EQ(selected.kind, Kind::Translation);
+  EXPECT_EQ(selected.channel, Channel::Stable);
+  EXPECT_STREQ(selected.source, hash.c_str());
+  EXPECT_STREQ(selected.keyset, oldHash.c_str());
+  EXPECT_STREQ(selected.entry.code, "fr");
+  EXPECT_STREQ(selected.entry.name, "French");
+  char path[MAX_CATALOG_PATH];
+  ASSERT_TRUE(immutableAssetPath(selected, selected.entry, path, sizeof(path)));
+  EXPECT_EQ(std::string(path), "snapshots/" + revision + "/translation/" + hash + ".yaml");
+}
+
+TEST(AssetCatalog, FinnishSupplementKeepsLegacyDiscoveryAndValidationSeparate) {
+  Options options;
+  options.hyphenationCatalog = HyphenationCatalog::Finnish;
+  char path[MAX_CATALOG_PATH];
+  EXPECT_TRUE(catalogPath(options, path, sizeof(path)));
+  EXPECT_STREQ(path, "catalogs/stable/hyphenation/fi.json");
+  EXPECT_TRUE(parse(catalog(entry("fi")), options));
+  EXPECT_FALSE(parse(catalog(entry("fr")), options));
+  EXPECT_FALSE(parse(catalog(entry("fi") + "," + entry("fi")), options));
+  EXPECT_FALSE(parse(catalog(entry("fi"))));
+  EXPECT_TRUE(parse(catalog(entry("fr"))));
+  options.hyphenationCatalog = HyphenationCatalog::Supplemental;
+  EXPECT_TRUE(canFallbackHyphenationCatalog(options, 404, "fi"));
+  EXPECT_TRUE(canFallbackHyphenationCatalog(options, 403, "fi"));
+  EXPECT_FALSE(canFallbackHyphenationCatalog(options, 500, "fi"));
+  EXPECT_FALSE(canFallbackHyphenationCatalog(options, 404, "da"));
+}
+
+TEST(AssetCatalog, DiscoveryPathsKeepContractsAndChannelsSeparate) {
+  char path[MAX_CATALOG_PATH];
+  auto options = translationOptions();
+  ASSERT_TRUE(catalogPath(options, path, sizeof(path)));
+  EXPECT_EQ(std::string(path), "catalogs/stable/translation/" + hash + "/" + oldHash + ".json");
+  const std::string original(path);
+  options.expectedSource = oldHash.c_str();
+  ASSERT_TRUE(catalogPath(options, path, sizeof(path)));
+  EXPECT_NE(std::string(path), original);
+  options.expectedSource = hash.c_str();
+  options.expectedKeyset = hash.c_str();
+  ASSERT_TRUE(catalogPath(options, path, sizeof(path)));
+  EXPECT_NE(std::string(path), original);
+  options = translationOptions();
+  options.expectedChannel = Channel::Rc;
+  ASSERT_TRUE(catalogPath(options, path, sizeof(path)));
+  EXPECT_EQ(std::string(path), "catalogs/rc/translation/" + hash + "/" + oldHash + ".json");
+  options.expectedKind = Kind::Hyphenation;
+  options.expectedSource = options.expectedKeyset = nullptr;
+  ASSERT_TRUE(catalogPath(options, path, sizeof(path)));
+  EXPECT_STREQ(path, "catalogs/rc/hyphenation.json");
+  options.expectedChannel = Channel::Stable;
+  ASSERT_TRUE(catalogPath(options, path, sizeof(path)));
+  EXPECT_STREQ(path, "catalogs/stable/hyphenation.json");
+}
+TEST(AssetCatalog, SupplementalHyphenationHasIndependentDiscoveryAndAllowlist) {
+  Options options;
+  options.hyphenationCatalog = HyphenationCatalog::Supplemental;
+  options.supportedSupplementalHyphenation = [](const char* code) { return std::strcmp(code, "be") == 0; };
+  char path[MAX_CATALOG_PATH];
+  ASSERT_TRUE(catalogPath(options, path, sizeof(path)));
+  EXPECT_STREQ(path, "catalogs/stable/hyphenation-supplement.json");
+  EXPECT_TRUE(parse(replace(catalog(entry("be")), "\"schema\":1", "\"schema\":3"), options));
+  EXPECT_FALSE(parse(replace(catalog(entry("de")), "\"schema\":1", "\"schema\":3"), options));
+  EXPECT_FALSE(parse(replace(catalog(entry("nl")), "\"schema\":1", "\"schema\":3"), options));
+  EXPECT_FALSE(parse(catalog(entry("be")), options));
+  EXPECT_FALSE(canFallbackHyphenationCatalog(options, 404, "de"));
+}
+
+TEST(AssetCatalog, ExtendedHyphenationCatalogPreservesLegacyContract) {
+  auto legacy = fixture("hyphenation.json");
+  ASSERT_FALSE(legacy.empty());
+  auto full = std::make_unique<Catalog>();
+  Parser legacyParser(*full, {});
+  ASSERT_TRUE(legacyParser.feed(legacy.data(), legacy.size()));
+  ASSERT_TRUE(legacyParser.finish());
+  EXPECT_EQ(full->count, MAX_LEGACY_HYPHENATION_ENTRIES);
+  EXPECT_STREQ(full->entries[0].code, "de");
+  char path[MAX_CATALOG_PATH];
+  ASSERT_TRUE(immutableAssetPath(*full, full->entries[0], path, sizeof(path)));
+  EXPECT_EQ(std::string(path),
+            "snapshots/" + std::string(full->revision) + "/hyphenation/" + full->entries[0].sha256 + ".cphyph");
+
+  Options extended;
+  extended.hyphenationCatalog = HyphenationCatalog::Extended;
+  ASSERT_TRUE(catalogPath(extended, path, sizeof(path)));
+  EXPECT_STREQ(path, "catalogs/stable/hyphenation-v2.json");
+  extended.expectedChannel = Channel::Rc;
+  ASSERT_TRUE(catalogPath(extended, path, sizeof(path)));
+  EXPECT_STREQ(path, "catalogs/rc/hyphenation-v2.json");
+  extended.expectedChannel = Channel::Stable;
+
+  auto modern = replace(legacy, "\"schema\":1", "\"schema\":2");
+  modern = replace(modern, "}]}", "}," + entry("nl") + "]}");
+  EXPECT_TRUE(parse(modern, extended));
+  EXPECT_FALSE(parse(modern));
+  EXPECT_FALSE(parse(legacy, extended));
+  EXPECT_FALSE(parse(replace(modern, "\"nl\"", "\"da\""), extended));
+  EXPECT_FALSE(parse(replace(modern, "}]}", "}," + entry("nl") + "]}"), extended));
+  EXPECT_FALSE(parse(replace(catalog(entry("nl")), "\"schema\":1", "\"schema\":2")));
+  EXPECT_FALSE(parse(catalog(entry("nl"))));
+}
+
+TEST(AssetCatalog, OnlyAbsentExtendedCatalogForLegacyPacksAllowsFallback) {
+  Options modern;
+  modern.hyphenationCatalog = HyphenationCatalog::Extended;
+  EXPECT_TRUE(canFallbackHyphenationCatalog(modern, 404, "de"));
+  EXPECT_TRUE(canFallbackHyphenationCatalog(modern, 403, "de"));
+  EXPECT_FALSE(canFallbackHyphenationCatalog(modern, 403, "nl"));
+  EXPECT_FALSE(canFallbackHyphenationCatalog(modern, 404, "nl"));
+  EXPECT_FALSE(canFallbackHyphenationCatalog(modern, 404, nullptr));
+  EXPECT_FALSE(canFallbackHyphenationCatalog(modern, 404, "en"));
+  for (const int error : {0, 200, 401, 500}) {
+    EXPECT_FALSE(canFallbackHyphenationCatalog(modern, error, "de"));
+  }
+  EXPECT_FALSE(canFallbackHyphenationCatalog({}, 404, "de"));
+  modern.expectedKind = Kind::Translation;
+  EXPECT_FALSE(canFallbackHyphenationCatalog(modern, 404, "de"));
+}
+
+TEST(AssetCatalog, DiscoveryPathsRejectInvalidContractsAndShortBuffers) {
+  char path[MAX_CATALOG_PATH];
+  auto options = translationOptions();
+  ASSERT_TRUE(catalogPath(options, path, sizeof(path)));
+  const size_t length = std::strlen(path);
+  EXPECT_FALSE(catalogPath(options, path, length));
+  EXPECT_STREQ(path, "");
+  EXPECT_TRUE(catalogPath(options, path, length + 1));
+  EXPECT_FALSE(catalogPath(options, nullptr, sizeof(path)));
+  EXPECT_FALSE(catalogPath(options, path, 0));
+  for (const char* bad : {static_cast<const char*>(nullptr), "", "../invalid", "abcd"}) {
+    options = translationOptions();
+    options.expectedSource = bad;
+    EXPECT_FALSE(catalogPath(options, path, sizeof(path)));
+    EXPECT_STREQ(path, "");
+    options = translationOptions();
+    options.expectedKeyset = bad;
+    EXPECT_FALSE(catalogPath(options, path, sizeof(path)));
+  }
+  const std::string uppercase(64, 'A');
+  options = translationOptions();
+  options.expectedSource = uppercase.c_str();
+  EXPECT_FALSE(catalogPath(options, path, sizeof(path)));
+}
+
 TEST(AssetCatalog, ValidBytewiseAndEveryChunkBoundary) {
   const auto input = catalog();
   for (size_t chunk = 1; chunk <= input.size(); ++chunk) EXPECT_TRUE(parse(input, {}, chunk)) << chunk;
@@ -161,7 +317,7 @@ TEST(AssetCatalog, CompatibilityAndRegistryFailClosed) {
   const auto translation = catalog(entry("FR", true), true);
   EXPECT_FALSE(parse(replace(translation, "\"source\":\"" + hash, "\"source\":\"" + oldHash), options));
   options.supportedTranslation = [](const char*, void*) { return false; };
-  EXPECT_FALSE(parse(translation, options));
+  EXPECT_TRUE(parse(translation, options));
   options.supportedTranslation = nullptr;
   EXPECT_FALSE(parse(translation, options));
   options = translationOptions();
@@ -172,6 +328,37 @@ TEST(AssetCatalog, CompatibilityAndRegistryFailClosed) {
     EXPECT_FALSE(parse(catalog(entry(code)))) << code;
   EXPECT_FALSE(parse(catalog(entry("EN", true), true), translationOptions()));
 }
+TEST(AssetCatalog, FutureTranslationsAreValidatedBeforeFiltering) {
+  auto options = translationOptions();
+  options.supportedTranslation = [](const char* code, void*) { return std::strcmp(code, "FR") == 0; };
+  const auto input = catalog(entry("NEW", true) + ',' + entry("FR", true) + ',' + entry("OTHER", true), true);
+  auto output = std::make_unique<Catalog>();
+  Parser parser(*output, options);
+  ASSERT_TRUE(parser.feed(input.data(), input.size()));
+  ASSERT_TRUE(parser.finish());
+  ASSERT_EQ(output->count, 1u);
+  EXPECT_STREQ(output->entries[0].code, "FR");
+  EXPECT_STREQ(output->entries[0].sha256, hash.c_str());
+  EXPECT_TRUE(parse(catalog(entry("NEW", true), true), options));
+  EXPECT_FALSE(parse(catalog(entry("NEW", true) + ',' + entry("new", true), true), options));
+  EXPECT_FALSE(parse(catalog(replace(entry("NEW", true), hash, "bad"), true), options));
+  EXPECT_FALSE(parse(catalog(replace(entry("NEW", true), "French", ""), true), options));
+  EXPECT_FALSE(parse(catalog(replace(entry("NEW", true), "\"bytes\":1", "\"bytes\":262145"), true), options));
+  EXPECT_FALSE(parse(catalog(entry("NEW", true), true) + "{}", options));
+  options.supportedTranslation = [](const char*, void*) { return false; };
+  auto empty = std::make_unique<Catalog>();
+  Parser emptyParser(*empty, options);
+  ASSERT_TRUE(emptyParser.feed(input.data(), input.size()));
+  ASSERT_TRUE(emptyParser.finish());
+  EXPECT_EQ(empty->count, 0u);
+  std::string entries;
+  for (size_t i = 0; i <= MAX_ENTRIES; ++i) {
+    if (!entries.empty()) entries += ',';
+    entries += entry("NEW" + std::to_string(i), true);
+  }
+  EXPECT_FALSE(parse(catalog(entries, true), options));
+}
+
 TEST(AssetCatalog, SizeAndHashBounds) {
   for (const auto* number : {"0", "262145", "4294967295", "4294967296", "999999999999999999999"})
     EXPECT_FALSE(parse(replace(catalog(), "\"bytes\":1", std::string("\"bytes\":") + number))) << number;

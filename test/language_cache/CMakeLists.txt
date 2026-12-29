@@ -35,19 +35,24 @@ add_custom_command(OUTPUT ${LANGUAGE_GENERATED}/I18nKeys.h ${LANGUAGE_GENERATED}
   WORKING_DIRECTORY ${REPO_ROOT} VERBATIM)
 add_custom_target(LanguageTestSchema DEPENDS ${LANGUAGE_GENERATED}/I18nKeys.h
   ${LANGUAGE_GENERATED}/I18nStrings.h ${LANGUAGE_GENERATED}/I18nStrings.cpp)
-add_executable(I18nIntegrationTool I18nIntegrationTool.cpp
-  ${REPO_ROOT}/lib/I18n/I18n.cpp ${REPO_ROOT}/lib/AssetCacheStorage/AssetCacheStorage.cpp ${LANGUAGE_GENERATED}/I18nStrings.cpp
-  ${REPO_ROOT}/lib/LanguageCache/LanguageCache.cpp
-  ${REPO_ROOT}/lib/HalFlashPartition/HalFlashPartition.cpp)
-add_dependencies(I18nIntegrationTool LanguageTestSchema)
-target_include_directories(I18nIntegrationTool PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/stubs
-  ${LANGUAGE_GENERATED} ${REPO_ROOT}/lib/I18n ${REPO_ROOT}/lib/LanguageCache
-  ${REPO_ROOT}/lib/HalFlashPartition ${REPO_ROOT}/lib/AssetCacheStorage ${REPO_ROOT}/lib/Memory)
-target_compile_definitions(I18nIntegrationTool PRIVATE SIMULATOR CROSSINK_ASSET_CACHE_TEST_PSRAM CROSSINK_LANGUAGE_BENCHMARK CROSSINK_LANGUAGE_BACKEND_PSRAM)
-target_compile_features(I18nIntegrationTool PRIVATE cxx_std_20)
-target_compile_options(I18nIntegrationTool PRIVATE -Wall -Wextra -Werror)
+# The benchmark build also stores strings that match English, so its packs are
+# larger than a device's. Starter files are installed with the firmware's encoding.
+foreach(tool I18nIntegrationTool I18nStarterTool)
+  add_executable(${tool} I18nIntegrationTool.cpp
+    ${REPO_ROOT}/lib/I18n/I18n.cpp ${REPO_ROOT}/lib/AssetCacheStorage/AssetCacheStorage.cpp ${LANGUAGE_GENERATED}/I18nStrings.cpp
+    ${REPO_ROOT}/lib/LanguageCache/LanguageCache.cpp
+    ${REPO_ROOT}/lib/HalFlashPartition/HalFlashPartition.cpp)
+  add_dependencies(${tool} LanguageTestSchema)
+  target_include_directories(${tool} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/stubs
+    ${LANGUAGE_GENERATED} ${REPO_ROOT}/lib/I18n ${REPO_ROOT}/lib/LanguageCache
+    ${REPO_ROOT}/lib/HalFlashPartition ${REPO_ROOT}/lib/AssetCacheStorage ${REPO_ROOT}/lib/Memory)
+  target_compile_definitions(${tool} PRIVATE SIMULATOR CROSSINK_ASSET_CACHE_TEST_PSRAM CROSSINK_LANGUAGE_BACKEND_PSRAM)
+  target_compile_features(${tool} PRIVATE cxx_std_20)
+  target_compile_options(${tool} PRIVATE -Wall -Wextra -Werror)
+endforeach()
+target_compile_definitions(I18nIntegrationTool PRIVATE CROSSINK_LANGUAGE_BENCHMARK)
 add_test(NAME I18nIntegrationTest COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/integration_test.py
-  $<TARGET_FILE:I18nIntegrationTool> ${REPO_ROOT})
+  $<TARGET_FILE:I18nIntegrationTool> ${REPO_ROOT} $<TARGET_FILE:I18nStarterTool>)
 
 add_executable(LanguageSettingsAtomicTest AtomicFileTest.cpp ${REPO_ROOT}/lib/Serialization/AtomicFile.cpp)
 target_include_directories(LanguageSettingsAtomicTest PRIVATE ${REPO_ROOT}/lib/Serialization)

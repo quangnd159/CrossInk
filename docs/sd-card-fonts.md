@@ -11,18 +11,46 @@ writing systems (Chinese/Japanese/Korean, Cyrillic, Greek, and more).
 - **Every reader** can use `.cpfont` font packs. These are fonts converted for
   CrossInk, with one file per size.
 - **X4 Classic, X4 Pro, and Sticky** can also use ordinary static TrueType
-  (`.ttf`) and OpenType (`.otf`) font files directly, in any size. The original
+  (`.ttf`) and OpenType (`.otf`) font files and the first face of static TrueType collections (`.ttc`) directly, in any size. The original
   X3 and X4 need `.cpfont` files.
 
 ## Available Pre-Built Fonts
 
 You can view pre-built fonts available for download at [Inky](https://inky.crossink.dev/#downloads).
 
+On X3 and X4, EPUB drop caps can use a higher-resolution 2-bit glyph from the closest larger ordinary
+`.cpfont` in the active SD-card font's folder (up to 44 pt). The reader loads only that glyph, not
+another font; body text and pagination are unchanged. If the larger size or the glyph is unavailable,
+the reader scales the current font as usual. No extra font format or companion file is needed.
+
 ## Converting Custom Fonts with CrossPoint's Font Builder
 
 To make `.cpfont` packs from your own TrueType/OpenType fonts, use CrossPoint's
 [Font Builder](https://crosspointreader.com/fonts). On X4 Classic, X4 Pro, and
 Sticky, static `.ttf` and `.otf` files do not need conversion.
+
+The local `fontconvert_sdcard.py --intervals latin-ext` preset includes combining
+accent marks (U+0300–U+036F). Regenerate older latin-ext packs from their original
+source fonts to add these glyphs; the source font must contain them. Preserve the
+source font license when distributing regenerated packs. Built-in and `reading`
+presets already include this range and do not need regeneration for this fix.
+The maintained `build-sd-fonts.py` pipeline adds `builtin`, so its existing packs
+also already request these marks.
+
+The local `cjk` preset also includes Enclosed CJK Letters and Months
+(U+3200–U+32FF), including ㈱, ㉑, and ㋐. Regenerate and replace older CJK
+`.cpfont` files from a source font containing those glyphs to add them.
+
+New Font Downloads packs use FreeType auto-hinting when generating the bitmaps.
+Already installed packs keep their original rendering until replaced. The catalog
+builder allows `force_autohint: false` for a family that needs FreeType’s default
+hinting instead.
+
+## Indic fonts
+
+Select a font for the script used in your book. The local SD font builder has Noto Sans and Noto Serif presets for Devanagari, Bengali/Assamese, Gurmukhi, Gujarati, Odia, Tamil, Telugu, Kannada, Malayalam and Sinhala. For example, use `--intervals devanagari,latin-ext,punctuation` with `fontconvert_sdcard.py` to embed Devanagari shaping data. Use `--no-shaping` to omit it. Older packs can be regenerated from the original fonts.
+
+With shaping data, conjuncts and vowel signs follow the font's OpenType rules. On scalable-font readers a supported static font can provide those tables directly. Without the tables, CrossInk reorders supported vowel signs. EPUB selection and clippings retain the original text.
 
 ## Installing Fonts
 
@@ -101,94 +129,9 @@ available, CrossInk chooses the closest size from the dictionary family. When th
 reader is low on memory, the dictionary may show in your reader font instead. This
 is normal. See [Dictionary](./dictionary.md) for more.
 
-### Generating dictionary font families (Advanced)
+Choose a font that includes pronunciation symbols if you use a dictionary.
+Prepared dictionary fonts are available from [Inky](https://inky.crossink.dev/#downloads).
 
-Use the dictionary-specific builder to generate the complete family catalog with
-the extra coverage used by dictionary definitions:
+### Damaged font files
 
-    python3 -m pip install -r lib/EpdFont/scripts/requirements.txt
-    python3 lib/EpdFont/scripts/build-dictionary-fonts.py \
-      --output-dir ./generated-dictionary-fonts \
-      --clean \
-      --jobs 2
-
-The dictionary build includes the `reading` ranges and the built-in ranges, plus
-IPA and phonetic-extension characters (`U+0250–U+02FF` and `U+1D00–U+1DBF`) and
-combining-mark ranges (`U+1DC0–U+1DFF`, `U+20D0–U+20FF`, and
-`U+FE20–U+FE2F`).
-
-The default output is `../crossink-fonts/dictionary-fonts`. Use a separate
-`--output-dir` for personal builds, because `--clean` removes the selected output
-directory before generating the fonts. The output contains family folders and ZIP
-archives; copy a family folder or unzip its archive into `/.fonts/` or `/fonts/`
-on the SD card. Use `--only FamilyA,FamilyB` to generate selected families.
-
-## Converting Custom Fonts with Python (Advanced)
-
-This section is for people comfortable with the command line. The steps below
-create `.cpfont` packs. X4 Classic, X4 Pro, and Sticky can use static `.ttf` or
-`.otf` files directly instead.
-
-### Prerequisites
-
-    pip install freetype-py fonttools
-
-### Single font (one style)
-
-    python3 lib/EpdFont/scripts/fontconvert_sdcard.py \
-      MyFont-Regular.ttf \
-      --intervals latin-ext \
-      --sizes 12,14,16,18 \
-      --style regular \
-      --name MyFont \
-      --output-dir ./MyFont/
-
-### Multi-style font
-
-    python3 lib/EpdFont/scripts/fontconvert_sdcard.py \
-      --regular MyFont-Regular.ttf \
-      --bold MyFont-Bold.ttf \
-      --italic MyFont-Italic.ttf \
-      --bolditalic MyFont-BoldItalic.ttf \
-      --intervals latin-ext \
-      --sizes 12,14,16,18 \
-      --name MyFont \
-      --output-dir ./MyFont/
-
-### Available Unicode interval presets
-
-| Preset        | Coverage                                                                                                             |
-| ------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `ascii`       | U+0020–U+007E (Basic Latin)                                                                                          |
-| `latin1`      | U+0080–U+00FF (Latin-1 Supplement)                                                                                   |
-| `latin-ext`   | European languages (Latin + Extended-A/B + punctuation + currency + letterlike symbols + minus sign + ligatures)                                                  |
-| `greek`       | Greek + Extended Greek                                                                                               |
-| `cyrillic`    | Cyrillic + Supplement                                                                                                |
-| `hebrew`      | Hebrew + Alphabetic Presentation Forms                                                                               |
-| `georgian`    | Georgian + Georgian Supplement                                                                                       |
-| `armenian`    | Armenian                                                                                                             |
-| `ethiopic`    | Ethiopic + Extended                                                                                                  |
-| `vietnamese`  | Vietnamese subset (ơ/ư and combining marks)                                                                          |
-| `punctuation` | General punctuation (U+2000–U+206F)                                                                                  |
-| `cjk`         | CJK Unified Ideographs + Hiragana + Katakana + Fullwidth                                                             |
-| `hangul`      | Korean Hangul syllables + Jamo + Compatibility Jamo                                                                  |
-| `cherokee`    | Cherokee (historic + supplement block)                                                                               |
-| `tifinagh`    | Tifinagh                                                                                                             |
-| `symbols`     | Math, currency, arrows, box-drawing, misc symbols, dingbats                                                          |
-| `reading`     | Literary fiction coverage: Latin, Greek, Cyrillic, math/symbol blocks, supplemental punctuation, and CJK quote marks |
-| `builtin`     | Matches the firmware's built-in font conversion intervals                                                            |
-
-Combine presets with commas: `--intervals latin-ext,greek,cyrillic`
-
-You can also specify arbitrary Unicode ranges directly:
-`--intervals latin-ext,(0x2100-0x214F)`
-
-To list all presets with codepoint counts:
-
-    python3 lib/EpdFont/scripts/fontconvert_sdcard.py --list-presets
-
-### Additional options
-
-`--force-autohint`: force FreeType's auto-hinter instead of the font's native hinting (useful when a font's built-in hints produce poor results at small sizes).
-
-Install custom fonts via the web interface or manual SD card copy.
+If the EPUB reader shows **Damaged font file**, a `.cpfont` file is damaged. Some characters may appear blank. Delete the font family folder and install it again. Clear the affected book’s reading cache if its spacing was built using the damaged font.

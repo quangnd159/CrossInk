@@ -100,7 +100,7 @@ TEST_F(DailyReading, SecondsForIncludesUncheckpointedSeconds) {
   EXPECT_EQ(seconds, 0u);  // missing day reads as zero
   EXPECT_TRUE(record(day, 7));
   EXPECT_TRUE(secondsFor(day, seconds));
-  EXPECT_EQ(seconds, 7u);  // cached before the 60-second checkpoint
+  EXPECT_EQ(seconds, 7u);  // cached before the five-minute checkpoint
   EXPECT_TRUE(flush());
   EXPECT_TRUE(secondsFor(day, seconds));
   EXPECT_EQ(seconds, 7u);
@@ -154,10 +154,47 @@ TEST_F(DailyReading, BoundedPayloadWithOptionalDailySeconds) {
   GlobalReadingStats g;
   g.totalReadingSeconds = 12345;
   ASSERT_TRUE(StatsUploadPayload::global(payload, sizeof(payload), "crossink-test", g, dayOf(21), 61));
-  EXPECT_NE(std::string(payload).find("\"daily\":[{\"date\":\"2026-10-21\",\"seconds\":61}]"), std::string::npos);
+  EXPECT_NE(std::string(payload).find("\"daily\":[{\"date\":\"2026-10-21\",\"seconds\":61,\"counter_id\":"),
+            std::string::npos);
   ASSERT_TRUE(StatsUploadPayload::global(payload, sizeof(payload), "crossink-test", g));
   EXPECT_EQ(std::string(payload).find("daily"), std::string::npos);
   EXPECT_FALSE(StatsUploadPayload::global(payload, 20, "crossink-test", g, dayOf(21), 61));
+}
+
+TEST_F(DailyReading, HistoryFlagsNeverReplaceOrInventDailyTime) {
+  GlobalReadingStats global;
+  global.totalReadingSeconds = 7200;
+  global.totalPagesTurned = 123;
+  global.readingHistoryAnchorDay = dayOf(21);
+  global.readingHistoryBits[0] = 7;  // Three read days, only one with a measured daily counter.
+  ASSERT_TRUE(write(dayOf(20), {600, 0}));
+
+  char payload[StatsUploadPayload::CAPACITY];
+  ASSERT_TRUE(StatsUploadPayload::global(payload, sizeof(payload), "crossink-test", global));
+  EXPECT_EQ(std::string(payload).find("\"daily\""), std::string::npos);
+  EXPECT_NE(std::string(payload).find("\"seconds\":7200"), std::string::npos);
+  EXPECT_NE(std::string(payload).find("\"pages\":123"), std::string::npos);
+
+  unsigned uploads = 0;
+  ASSERT_TRUE(uploadPending(
+      [](void* context, uint32_t day, uint32_t seconds) {
+        ++*static_cast<unsigned*>(context);
+        EXPECT_EQ(day, dayOf(20));
+        EXPECT_EQ(seconds, 600u);
+        return true;
+      },
+      &uploads));
+  EXPECT_EQ(uploads, 1u);
+  Counter counter;
+  ASSERT_TRUE(read(dayOf(20), counter));
+  EXPECT_EQ(counter.seconds, 600u);
+  EXPECT_EQ(counter.uploaded, 600u);
+  // An overlapping bitmap-only snapshot after acknowledgment still sends no zero-time rows.
+  ASSERT_TRUE(StatsUploadPayload::global(payload, sizeof(payload), "crossink-test", global));
+  EXPECT_EQ(std::string(payload).find("\"daily\""), std::string::npos);
+  EXPECT_EQ(secondsOn(20), 600u);
+  EXPECT_EQ(secondsOn(19), 0u);
+  EXPECT_EQ(secondsOn(21), 0u);
 }
 
 TEST_F(DailyReading, BookBatchMatchesSingleBookPayloadAndRollsBackOverflow) {
@@ -222,6 +259,7 @@ TEST_F(DailyReading, KeepsDeferredShortSecondsAfterTransientStorageFault) {
 TEST_F(DailyReading, RecoveredUploadAckCanRetryAfterPublishFailure) {
   const uint32_t day = dayOf(25);
   ASSERT_TRUE(record(day, 60));
+  ASSERT_TRUE(flush());
   Counter c;
   ASSERT_TRUE(read(day, c));
   c.uploaded = c.seconds;
@@ -762,4 +800,75 @@ TEST_F(DailyReading, CleanupConvertsLegacyWithoutDeletingUnsyncedHistory) {
   const size_t writes = faults.writes;
   ASSERT_TRUE(pruneSyncedMonths({2026, 10, 19}));
   EXPECT_EQ(faults.writes, writes);
+}
+
+TEST_F(DailyReading, PeriodicCheckpointsWaitForFiveMinutesAndExplicitFlushSavesTheRemainder) {
+  const auto day = dayOf(17);
+  ASSERT_TRUE(record(day, 299));
+  Counter c;
+  ASSERT_TRUE(read(day, c));
+  EXPECT_EQ(c.seconds, 0u);
+  ASSERT_TRUE(record(day, 1));
+  ASSERT_TRUE(read(day, c));
+  EXPECT_EQ(c.seconds, 300u);
+  const auto writes = faults.writes;
+  ASSERT_TRUE(record(day, 299));
+  EXPECT_EQ(faults.writes, writes);
+  ASSERT_TRUE(read(day, c));
+  EXPECT_EQ(c.seconds, 300u);
+  ASSERT_TRUE(flush());  // Exit/restart/global save bypasses the periodic threshold.
+  ASSERT_TRUE(read(day, c));
+  EXPECT_EQ(c.seconds, 599u);
+  const auto flushedWrites = faults.writes;
+  ASSERT_TRUE(flush());
+  EXPECT_EQ(faults.writes, flushedWrites);
+}
+
+TEST_F(DailyReading, FailedFiveMinuteCheckpointRetainsAcceptedTimeForExplicitFlush) {
+  const auto day = dayOf(17);
+  ASSERT_TRUE(record(day, 299));
+  faults.failOpenWrite = true;
+  ASSERT_TRUE(record(day, 1));
+  uint32_t seconds = 0;
+  ASSERT_TRUE(secondsFor(day, seconds));
+  EXPECT_EQ(seconds, 300u);
+  EXPECT_FALSE(flush());
+  faults.failOpenWrite = false;
+  ASSERT_TRUE(flush());
+  Counter c;
+  ASSERT_TRUE(read(day, c));
+  EXPECT_EQ(c.seconds, 300u);
+}
+
+TEST_F(DailyReading, DefersDueCheckpointWhilePagingWithoutLosingAcceptedSeconds) {
+  Session s;
+  s.start(dt(1, 12), 48);
+  ASSERT_TRUE(s.accept(dt(1, 12, 5), 48, 300, 300, false));
+  Counter disk;
+  ASSERT_TRUE(read(dayOf(1), disk));
+  EXPECT_EQ(disk.seconds, 0u);
+  s.start(dt(1, 12, 5), 48);
+  ASSERT_TRUE(s.accept(dt(1, 12, 5, 10), 48, 10, 310, false));
+  ASSERT_TRUE(read(dayOf(1), disk));
+  EXPECT_EQ(disk.seconds, 0u);
+  faults.failOpenWrite = true;
+  EXPECT_FALSE(checkpointIfDue());
+  faults.failOpenWrite = false;
+  ASSERT_TRUE(checkpointIfDue());
+  ASSERT_TRUE(read(dayOf(1), disk));
+  EXPECT_EQ(disk.seconds, 310u);
+  ASSERT_TRUE(checkpointIfDue());
+  EXPECT_EQ(secondsOn(1), 310u);
+}
+TEST_F(DailyReading, ExplicitFlushBypassesDeferralAcrossMidnight) {
+  Session s;
+  s.start(dt(1, 23, 59, 45), 48);
+  ASSERT_TRUE(s.accept(dt(2, 0, 0, 15), 48, 30, 30, false));
+  ASSERT_TRUE(checkpointIfDue());
+  Counter disk;
+  ASSERT_TRUE(read(dayOf(1), disk));
+  EXPECT_EQ(disk.seconds, 0u);
+  ASSERT_TRUE(flush());
+  EXPECT_EQ(secondsOn(1), 15u);
+  EXPECT_EQ(secondsOn(2), 15u);
 }

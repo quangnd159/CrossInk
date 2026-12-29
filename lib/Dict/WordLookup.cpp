@@ -57,28 +57,19 @@ bool hasNameChar(const std::string& text) {
 
 uint8_t WordLookup::lookupAll(const std::string& paragraphText, const size_t byteOffset,
                               uint8_t priority[MAX_WINDOW_CHARS], const int maxChars) {
-  uint8_t found = 0;
-  if (byteOffset >= paragraphText.size()) return found;
+  if (byteOffset >= paragraphText.size()) return 0;
+  // Collect where each window ends; the index then answers all of them in one pass.
+  const char* text = paragraphText.data() + byteOffset;
+  const size_t avail = paragraphText.size() - byteOffset;
   const int limit = std::min(maxChars, MAX_WINDOW_CHARS);
-  for (int windowChars = 1; windowChars <= limit; windowChars++) {
-    const size_t windowEnd = advanceChars(paragraphText, byteOffset, windowChars);
-    if (windowEnd <= byteOffset) break;
-    if (windowChars > 1 && windowEnd == advanceChars(paragraphText, byteOffset, windowChars - 1))
-      break;  // text ran out
-    // Stack copy rather than substr(): this runs for every window of every cell of a page.
-    char window[MAX_WINDOW_CHARS * 4 + 1];
-    const size_t windowLen = windowEnd - byteOffset;
-    if (windowLen >= sizeof(window)) break;
-    std::memcpy(window, paragraphText.data() + byteOffset, windowLen);
-    window[windowLen] = '\0';
-    if (std::memchr(window, '\0', windowLen) != nullptr) break;
-    DictEntry entry;
-    if (DictIndex::lookupExact(window, entry, DictIndex::DICT_ALL, /*needDefinition=*/false)) {
-      found |= static_cast<uint8_t>(1u << (windowChars - 1));
-      priority[windowChars - 1] = entry.priority;
-    }
+  uint8_t ends[MAX_WINDOW_CHARS];
+  int count = 0;
+  size_t end = 0;
+  while (count < limit && end < avail && text[end] != '\0') {
+    end = std::min(avail, end + utf8CharBytes(static_cast<unsigned char>(text[end])));
+    ends[count++] = static_cast<uint8_t>(end);
   }
-  return found;
+  return DictIndex::matchPrefixes(text, ends, count, priority);
 }
 
 bool WordLookup::lookup(const std::string& paragraphText, size_t byteOffset, WordLookupResult& out,

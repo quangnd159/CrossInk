@@ -24,6 +24,10 @@ bool present(GfxRenderer& renderer);
 // page, so the reader can postpone its own redraw. Clears the flag.
 bool consumePresented();
 
+// A dictionary screen is drawing. A redraw queued before the dismissal can run
+// after present(), and then the reader must repaint. Caller holds RenderLock.
+void noteCovered();
+
 // Copy the saved page into the framebuffer without refreshing or consuming it,
 // so a modal can repaint its backdrop without re-rendering the reader page (or
 // swapping the reader SD font back in). Caller holds RenderLock.

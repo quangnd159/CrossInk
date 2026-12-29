@@ -74,6 +74,28 @@ int main() {
   assert(HalFile::liveFiles == 0);
   std::memset(data, 0x42, sizeof(data));
   assert(storage.write(0, data, sizeof(data)));
+  {
+    const auto opens = HalStorage::opens, seeks = HalFile::seeks;
+    // Larger than the verify scratch: one open/seek for the entire readback.
+    const std::string expected(4096, '\x42');
+    assert(storage.write(4096, expected.data(), expected.size()));
+    const auto afterWrite = HalStorage::opens;
+    assert(storage.verify(4096, expected.data(), expected.size()));
+    assert(HalStorage::opens == afterWrite + 1 && afterWrite == opens + 1);
+    assert(HalFile::seeks == seeks + 2 && HalFile::liveFiles == 0);
+    assert(!storage.verify(4097, expected.data(), expected.size()));
+    HalFile::failRead = true;
+    assert(!storage.verify(4096, expected.data(), expected.size()));
+    HalFile::failRead = false;
+    HalFile::failOpen = true;
+    assert(!storage.verify(4096, expected.data(), expected.size()));
+    HalFile::failOpen = false;
+    HalFile::failClose = true;
+    assert(!storage.verify(4096, expected.data(), expected.size()));
+    HalFile::failClose = false;
+    assert(!storage.verify(storage.size(), expected.data(), expected.size()));
+    assert(HalFile::liveFiles == 0);
+  }
   AssetCacheStorage::Mapping snapshot;
   assert(storage.map(0, sizeof(data), snapshot));
   assert(snapshot.psram && snapshot.data[0] == 0x42);
@@ -106,5 +128,37 @@ int main() {
   const std::string actual((std::istreambuf_iterator<char>(file)), {});
   file.close();
   assert(actual == factory);
+#ifdef CROSSINK_ASSET_CACHE_TEST_PSRAM
+  // Stock Picco. Both old banks and the two language slots contain distinct data.
+  constexpr size_t slot = 65536, oldBank = (0x80000 - 2 * slot) / 2;
+  std::string picco(0x80000, 'A');
+  std::fill(picco.begin() + oldBank, picco.begin() + 2 * oldBank, 'B');
+  std::fill(picco.begin() + 2 * oldBank, picco.end() - slot, 'L');
+  std::fill(picco.end() - slot, picco.end(), 'M');
+  std::ofstream(flashPath, std::ios::binary).write(picco.data(), picco.size());
+  AssetCacheStorage compact;
+  assert(compact.begin() && compact.usesSd() && !std::filesystem::exists(sdPath));
+  const size_t bank = (compact.size() - 2 * slot) / 2;
+  const auto checkLayout = [&] {
+    uint8_t pair[2];
+    AssetCacheReadSession session(compact);
+    assert(session && compact.read(oldBank - 1, pair, 2) && pair[0] == 'A' && pair[1] == 0xff);
+    assert(compact.read(bank, pair, 1) && pair[0] == 'B');
+    assert(compact.read(2 * bank - 1, pair, 2) && pair[0] == 0xff && pair[1] == 'L');
+    assert(compact.read(compact.size() - slot, pair, 1) && pair[0] == 'M');
+  };
+  checkLayout();
+  HalFile::failClose = true;
+  assert(!compact.begin(true) && !std::filesystem::exists(sdPath));
+  HalFile::failClose = false;
+  assert(compact.begin(true));
+  checkLayout();
+  const std::string german(206259, 'g');
+  assert(german.size() > oldBank && compact.write(bank, german.data(), german.size()));
+  AssetCacheStorage reboot;
+  assert(reboot.begin() && reboot.verify(bank, german.data(), german.size()));
+  std::ifstream preserved(flashPath, std::ios::binary);
+  assert(std::string(std::istreambuf_iterator<char>(preserved), {}) == picco);
+#endif
   std::filesystem::remove_all(root);
 }

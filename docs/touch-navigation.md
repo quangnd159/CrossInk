@@ -6,12 +6,20 @@ nav_order: 2
 # Touch Navigation
 
 This page covers how to get around CrossInk with your fingers on touchscreen
-devices (Sticky and X4 Pro). For turning pages and other gestures while reading,
+devices (including Sticky, X4 Pro, and EEGO). For turning pages and other
+gestures while reading,
 see [Controls](./controls.md) and
 [Touch Reader Controls](./user-guide.md#touch-reader-controls).
 
 Tap anything on screen to select or open it. In long lists, swipe up or down to
 move through the list.
+
+## Restoring touch on EEGO
+
+If you turn off the EEGO touchscreen, restarting the device re-enables it
+automatically. Up + Down is reserved for EEGO's hardware reset, so it is not
+available as a shortcut or Quick Actions trigger. Other devices keep their
+existing touchscreen and Up + Down behavior.
 
 ## Home-screen swipes
 
@@ -44,6 +52,8 @@ or swipe right starting from the left edge.
 Swipe up on the Dashboard or Minimal Home screen to see shortcuts. Which ones
 appear depends on what you have set up:
 
+Open File Transfer to access OPDS Browser.
+
 - **Library** (or **Browse Files** when swapped)
 - **OPDS Browser**, if you have added an OPDS server
 - **Bookmarks & Clippings**, if you have saved any
@@ -59,7 +69,7 @@ Dashboard, or Minimal Home screen to switch to the other recent book.
 
 ## Cover Grid Home
 
-On PSRAM devices such as Sticky and X4 Pro, choose **Settings > Display > UI
+On supported devices such as Sticky and X4 Pro, choose **Settings > Display > UI
 Theme > Cover Grid** for a Home screen with the current book and up to six
 additional covers. Tap a cover to open its book. This is a separate Home theme
 from Library's **Recently Opened View** grid option.

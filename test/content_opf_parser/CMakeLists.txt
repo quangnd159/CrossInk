@@ -2,6 +2,7 @@ find_package(EXPAT REQUIRED)
 
 add_executable(ContentOpfParserTest
   ContentOpfParserTest.cpp
+  EncryptionManifestProbeTest.cpp
   ${REPO_ROOT}/lib/Epub/Epub/parsers/ContentOpfParser.cpp
   ${REPO_ROOT}/lib/Utf8/Utf8.cpp
 )
@@ -13,6 +14,7 @@ target_include_directories(ContentOpfParserTest PRIVATE
   ${REPO_ROOT}/lib/Utf8
   ${REPO_ROOT}/lib/Memory
   ${REPO_ROOT}/lib/MemoryBudget
+  ${REPO_ROOT}/lib/Serialization
 )
 
 target_link_libraries(ContentOpfParserTest PRIVATE

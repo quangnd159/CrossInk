@@ -1,0 +1,6 @@
+add_executable(CodedGlyphTest CodedGlyphTest.cpp ${REPO_ROOT}/lib/EpdFont/EpdFont.cpp ${REPO_ROOT}/lib/Utf8/Utf8.cpp)
+target_include_directories(CodedGlyphTest PRIVATE ${REPO_ROOT}/lib/EpdFont ${REPO_ROOT}/lib/Utf8 ${REPO_ROOT}/lib/Memory)
+target_compile_options(CodedGlyphTest PRIVATE -fsanitize=address,undefined)
+target_link_options(CodedGlyphTest PRIVATE -fsanitize=address,undefined)
+target_link_libraries(CodedGlyphTest PRIVATE crosspoint_test_common GTest::gtest_main)
+gtest_discover_tests(CodedGlyphTest)

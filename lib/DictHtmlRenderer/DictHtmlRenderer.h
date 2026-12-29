@@ -65,10 +65,14 @@ class DictHtmlRenderer {
   // on success. Used by the definition view so only one page is ever resident.
   bool renderFromFileStreaming(const char* dictPath, uint32_t offset, uint32_t size, const SpanSink& sink);
 
+  // As above for a definition that is already in RAM; `html` must outlive the call.
+  bool renderFromMemoryStreaming(const char* html, uint32_t size, const SpanSink& sink);
+
   // Recovery path for browser-tolerated HTML that Expat cannot parse (for
   // example, repeated <li> tags without matching </li> tags). Streams the
   // visible text while discarding tags and preserving basic block breaks.
   bool renderPlainTextFromFileStreaming(const char* dictPath, uint32_t offset, uint32_t size, const SpanSink& sink);
+  bool renderPlainTextFromMemoryStreaming(const char* html, uint32_t size, const SpanSink& sink);
 
 #ifdef DICT_HTML_RENDERER_TRACK_UNKNOWN
   bool hasUnknownTags() const { return unknownTagCount > 0; }
@@ -146,10 +150,19 @@ class DictHtmlRenderer {
   void emitText(const char* s, int len);
   void flushPending();
 
-  // Shared parse driver: feeds an already-open, already-seeked file through expat
-  // (synthetic root + 512-byte chunk loop + entity resolution). Used by both the
-  // batch renderFromFile() and the streaming renderFromFileStreaming().
-  void parseOpenFile(HalFile& file, uint32_t size);
+  // Where a definition's bytes come from: an already-open, already-seeked file, or RAM.
+  struct ByteSource {
+    HalFile* file = nullptr;
+    const char* memory = nullptr;
+    int read(char* out, uint32_t count);  // Bytes delivered; <= 0 on failure.
+  };
+
+  // Shared parse driver: feeds a source through expat (synthetic root + 512-byte
+  // chunk loop + entity resolution) for the batch and both streaming entry points.
+  void parseSource(ByteSource source, uint32_t size);
+
+  // Shared driver of the plain-text recovery entry points. False on a read failure.
+  bool plainTextSource(ByteSource source, uint32_t size, const SpanSink& sink);
 
   // Feed a buffer through the entity resolver into expat. If the buffer ends mid-entity,
   // the partial entity is written to carry/carryLen for prepending to the next chunk.

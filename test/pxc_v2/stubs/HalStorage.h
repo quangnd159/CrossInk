@@ -18,8 +18,12 @@ inline constexpr oflag_t O_RDWR = 1;
 
 struct HostFileData {
   std::vector<uint8_t> bytes;
+  uint32_t modified = 0;
   bool failClose = false;
+  size_t openCalls = 0;
   size_t readCalls = 0;
+  size_t splitSectorReads = 0;  // Long reads that stop inside a 512-byte sector before the file ends.
+  size_t writeCalls = 0;
   size_t seekCalls = 0;
   size_t readFailAt = std::numeric_limits<size_t>::max();
   size_t failAt = std::numeric_limits<size_t>::max();
@@ -30,10 +34,11 @@ class HalFile : public Print {
   HalFile() = default;
   explicit HalFile(std::shared_ptr<HostFileData> data) : data_(std::move(data)) {}
 
-  void flush() {}
+  void flush() override {}
   size_t size() const { return data_ ? data_->bytes.size() : 0; }
+  uint32_t modificationTime() const { return data_ ? data_->modified : 0; }
   size_t fileSize() const { return size(); }
-  int available() const { return data_ && cursor_ < data_->bytes.size(); }
+  int available() const { return data_ ? static_cast<int>(data_->bytes.size() - cursor_) : 0; }
   size_t position() const { return cursor_; }
 
   int read(void* output, const size_t length) {
@@ -43,6 +48,7 @@ class HalFile : public Print {
     const size_t readable = std::min(length, end - std::min(cursor_, end));
     if (readable > 0) std::copy_n(data_->bytes.data() + cursor_, readable, static_cast<uint8_t*>(output));
     cursor_ += readable;
+    if (length >= 512 && cursor_ % 512 != 0 && cursor_ != data_->bytes.size()) ++data_->splitSectorReads;
     return static_cast<int>(readable);
   }
 
@@ -58,6 +64,7 @@ class HalFile : public Print {
   size_t write(const uint8_t value) override { return write(&value, 1); }
   size_t write(const uint8_t* input, const size_t length) override {
     if (!data_ || cursor_ >= data_->failAt) return 0;
+    ++data_->writeCalls;
     const size_t writable = std::min(length, data_->failAt - cursor_);
     if (cursor_ + writable > data_->bytes.size()) data_->bytes.resize(cursor_ + writable);
     if (writable > 0) std::copy_n(input, writable, data_->bytes.begin() + static_cast<std::ptrdiff_t>(cursor_));
@@ -90,6 +97,7 @@ class HalStorage {
     return storage;
   }
 
+  uint32_t revision_ = 0;
   std::string failRenameFrom;
   std::string failRemovePath;
   bool failAllRenames = false;
@@ -113,7 +121,9 @@ class HalStorage {
 
   HalFile open(const char* path, oflag_t) {
     const auto found = files_.find(path);
-    return found == files_.end() ? HalFile{} : HalFile(found->second);
+    if (found == files_.end()) return {};
+    ++found->second->openCalls;
+    return HalFile(found->second);
   }
   bool openFileForRead(const char*, const std::string& path, HalFile& file) {
     file = open(path.c_str(), O_RDONLY);
@@ -126,7 +136,10 @@ class HalStorage {
     return true;
   }
 
+  size_t writeCalls(const std::string& path) const { return files_.at(path)->writeCalls; }
+  size_t openCalls(const std::string& path) const { return files_.at(path)->openCalls; }
   size_t readCalls(const std::string& path) const { return files_.at(path)->readCalls; }
+  size_t splitSectorReads(const std::string& path) const { return files_.at(path)->splitSectorReads; }
   size_t seekCalls(const std::string& path) const { return files_.at(path)->seekCalls; }
   void failClose(const std::string& path) { files_.at(path)->failClose = true; }
   void failReadsAt(const std::string& path, size_t offset) { files_.at(path)->readFailAt = offset; }
@@ -134,6 +147,7 @@ class HalStorage {
   const std::vector<uint8_t>& bytes(const std::string& path) const { return files_.at(path)->bytes; }
   void put(const std::string& path, std::vector<uint8_t> bytes) {
     auto data = std::make_shared<HostFileData>();
+    data->modified = ++revision_;
     data->bytes = std::move(bytes);
     files_[path] = std::move(data);
   }

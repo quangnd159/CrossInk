@@ -54,6 +54,8 @@ bool consumePresented() {
   return presented;
 }
 
+void noteCovered() { g_presented = false; }
+
 bool copyTo(GfxRenderer& renderer) {
   if (!g_valid || !g_frame || g_frameBytes != renderer.getBufferSize()) return false;
   memcpy(renderer.getFrameBuffer(), g_frame.get(), g_frameBytes);

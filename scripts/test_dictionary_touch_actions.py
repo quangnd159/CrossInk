@@ -20,6 +20,7 @@ def method(source, signature):
 
 
 FIXTURE = r'''
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <cstdlib>
@@ -28,8 +29,10 @@ FIXTURE = r'''
 #include <utility>
 static bool locked = false;
 struct RenderLock {
+  enum class Mode { Blocking, Try };
   bool owns = true;
-  template<class T> explicit RenderLock(T&) {
+  bool ownsLock() const { return owns; }
+  template<class T> explicit RenderLock(T&, Mode = Mode::Blocking) {
     if (locked) { std::cerr << "recursive render lock\n"; std::exit(3); }
     locked = true;
   }
@@ -52,14 +55,23 @@ struct Rect {
   int x, y, width, height;
   bool contains(int a,int b) const { return a>=x && a<x+width && b>=y && b<y+height; }
 };
-struct Layout { Rect actions[2]{{10,20,80,40},{100,20,80,40}}; Rect startHandle{90,140,10,10},endHandle{120,140,10,10}; };
+constexpr int lookupAction = 0, clipAction = 1;
+struct Handle { Rect hit; };
+struct Layout {
+  Rect actions[2]{{10,20,80,40},{100,20,80,40}};
+  Handle start{{90,140,10,10}}, end{{120,140,10,10}};
+};
+const Handle* handleAt(const Layout& l,int x,int y) {
+  return l.start.hit.contains(x,y) ? &l.start : l.end.hit.contains(x,y) ? &l.end : nullptr;
+}
 int actionAt(const Layout& l,int x,int y) {
   for (int i=0;i<2;++i) if(l.actions[i].contains(x,y)) return i;
   return -1;
 }
 }
 struct Word {
-  int screenX=100,screenY=100,width=20;
+  int screenX=100,screenY=100,width=20,row=0;
+  bool isRtl=false;
   int heightOr(int height) const { return height; }
 };
 struct Navigator {
@@ -116,6 +128,16 @@ class DictionaryWordSelectActivity {
   std::string finishTouchLookupPhrase() { return "老师"; }
   void finishWithClippingRequest() { assert(locked); ++clips; }
   TextSelectionOverlay::Layout touchSelectionLayout() const { return {}; }
+  struct WorkingSet { struct Row { int yPos=100; } rows[1]; } workingSet_;
+  int touchDragX_=0,touchDragY_=0;
+  bool touchDragReleased_=false,touchPressPending_=false,touchTapPending_=false;
+  void sampleTouchDrag() { touchDragReleased_ = true; }  // every scenario is a completed tap
+  void updateTouchDrag() {}
+  void resetTouchDragTracking(int x,int y) {
+    touchDragStartX_=touchDragX_=x; touchDragStartY_=touchDragY_=y;
+    touchDragHasMoved_=touchDragReleased_=false;
+  }
+  bool beginTouchPress(const TextSelectionOverlay::Layout&,int,int);
   void performTouchSelectionAction(int);
   bool handleTouchSelection();
   void presentReaderPage();
@@ -168,6 +190,7 @@ def main():
         "void DictionaryWordSelectActivity::cancelToReader()",
         "void DictionaryWordSelectActivity::performTouchSelectionAction(",
         "bool DictionaryWordSelectActivity::handleTouchSelection()",
+        "bool DictionaryWordSelectActivity::beginTouchPress(",
     ]
     with tempfile.TemporaryDirectory(prefix="crossink-touch-actions-") as directory:
         base = Path(directory)

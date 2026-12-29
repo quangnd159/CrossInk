@@ -13,7 +13,7 @@ static TTF.
 Usage:
     python3 make-cjk-ui-ttf.py [SOURCE.otf] [OUTPUT.ttf]
 
-Copy the output to /.crosspoint/languages/fonts/Noto Sans SC/ on the SD card,
+Copy the output to /.crossink/languages/fonts/Noto Sans SC/ on the SD card,
 then choose it in Settings > System > Device > UI Font.
 """
 

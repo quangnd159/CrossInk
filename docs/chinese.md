@@ -26,12 +26,12 @@ matching place on the card:
 | In the zip | Copy into, on the card |
 | --- | --- |
 | `fonts/NotoSansSC` | `fonts/` |
-| `.crosspoint/languages/chinese-simplified.yaml` | `.crosspoint/languages/` |
-| `.crosspoint/languages/fonts/Noto Sans SC` | `.crosspoint/languages/fonts/` |
+| `.crossink/languages/chinese-simplified.yaml` | `.crossink/languages/` |
+| `.crossink/languages/fonts/Noto Sans SC` | `.crossink/languages/fonts/` |
 
-Do not drag the whole `.crosspoint` or `fonts` folder onto the card. On a Mac,
-Finder offers to Replace the card's folder, which deletes your settings, reading
-progress and fonts. `.crosspoint` is hidden; show it with Cmd+Shift+. in Finder,
+Do not drag the whole `.crossink` or `fonts` folder onto the card. On a Mac,
+Finder offers to Replace the card's folder, which deletes your other languages,
+hyphenation packs and fonts. `.crossink` is hidden; show it with Cmd+Shift+. in Finder,
 or View > Show > Hidden items in Windows File Explorer.
 
 ### StarDict format (Xteink Licorice, KOReader)
@@ -78,9 +78,14 @@ glyph size for all menu text, to fit in their flash.
 To switch the menus to Chinese:
 
 1. Copy `chinese-simplified.yaml` from `lib/I18n/translations/` (or from the
-   release's language ZIP) to `/.crosspoint/languages/` on the card.
+   release's language ZIP) to `/.crossink/languages/` on the card.
 2. On the reader, open **Settings > System > Device > Language** and choose
    **简体中文**. The reader restarts in Chinese.
+
+Versions before CrossInk 2.x read these files from `/.crosspoint/languages/`. If
+yours are still there, copy them to `/.crossink/languages/`: the reader no longer
+looks in the old folder. Leave the rest of `.crosspoint` alone; it holds your
+settings and reading progress.
 
 After a firmware update, replace this YAML with the current release’s file and
 select **简体中文** again, even if it is already selected. Firmware updates keep
@@ -97,8 +102,8 @@ python3 lib/EpdFont/scripts/make-cjk-ui-ttf.py
 ```
 
 Copy the resulting `NotoSansSC-UI.ttf` (about 9 MB) to
-`/.crosspoint/languages/fonts/Noto Sans SC/`, then choose **Noto Sans SC** in
-**Settings > System > Device > UI Font**. The built-in glyphs still draw the
+`/.crossink/languages/fonts/Noto Sans SC/`, then choose **Noto Sans SC** in
+**Settings > System > Device > UI Fallback Font**. The built-in glyphs still draw the
 common characters; the UI Font only fills in the rest.
 
 ## Looking words up

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
@@ -59,10 +60,11 @@ void queueFontIntegrityAlert() {
 int findCurrentFontIndex(const SdCardFontRegistry* registry, const char* sdFontFamilyName, uint8_t fontFamily) {
   if (sdFontFamilyName[0] != '\0' && registry) {
     const auto& families = registry->getFamilies();
-    for (int i = 0; i < static_cast<int>(families.size()); i++) {
-      if (families[i].name == sdFontFamilyName) {
-        return CrossPointSettings::BUILTIN_FONT_COUNT + i;
-      }
+    const auto family = std::find_if(families.begin(), families.end(), [sdFontFamilyName](const auto& candidate) {
+      return candidate.name == sdFontFamilyName;
+    });
+    if (family != families.end()) {
+      return CrossPointSettings::BUILTIN_FONT_COUNT + static_cast<int>(std::distance(families.begin(), family));
     }
   }
 
@@ -291,11 +293,8 @@ void FontSelectionActivity::handleSelection() {
 
 void FontSelectionActivity::renderPreviewPane(int top, int height, int fontId, const char* fontName) const {
   const auto safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
-  const int left =
-      renderer.hasCustomViewableInsets() ? std::max(metrics_.previewPadding, safe.x) : metrics_.previewPadding;
-  const int right = renderer.hasCustomViewableInsets()
-                        ? std::min(renderer.getScreenWidth() - metrics_.previewPadding, safe.x + safe.width)
-                        : renderer.getScreenWidth() - metrics_.previewPadding;
+  const int left = std::max(metrics_.previewPadding, safe.x);
+  const int right = std::min(renderer.getScreenWidth() - metrics_.previewPadding, safe.x + safe.width);
   const int width = right - left;
   if (width <= 0 || height <= 0) return;
 
@@ -309,8 +308,9 @@ void FontSelectionActivity::renderPreviewPane(int top, int height, int fontId, c
   const int dividerY = top + height - metrics_.previewPadding - labelH - labelGap;
   const int bottomDividerY = top + height + metrics_.verticalSpacing / 2;
   const int labelY = dividerY + (bottomDividerY - dividerY - labelH) / 2;
-  renderer.drawLine(0, dividerY, renderer.getScreenWidth() - 1, dividerY);
-  renderer.drawText(labelFontId, left, labelY, labelBuf);
+  renderer.drawLine(safe.x, dividerY, safe.x + safe.width - 1, dividerY);
+  const auto visibleLabel = renderer.truncatedText(labelFontId, labelBuf, width);
+  renderer.drawText(labelFontId, left, labelY, visibleLabel.c_str());
 
   if (fontId == 0) return;
 
@@ -430,7 +430,8 @@ void FontSelectionActivity::buildListScreen(UiApp::ScreenType& screen) {
 void FontSelectionActivity::updateLayoutMetrics() {
   metrics_ = UITheme::getInstance().getMetrics();
   afterHeader = TouchHeaderBackButton::contentTop(renderer, mappedInput) + metrics_.verticalSpacing;
-  bottomReserved = UITheme::getButtonHintsReserve(renderer) + metrics_.verticalSpacing;
+  const auto safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+  bottomReserved = renderer.getScreenHeight() - safe.y - safe.height + metrics_.verticalSpacing;
   usableHeight = renderer.getScreenHeight() - afterHeader - bottomReserved;
   previewHeight = usableHeight * metrics_.previewHeightPercent / 100;
 }
@@ -462,7 +463,9 @@ void FontSelectionActivity::render(RenderLock&&) {
                                     : nullptr;
   renderPreviewPane(previewTop, previewHeight, previewFontId, previewFontName);
 
-  renderer.drawLine(0, listTop - metrics_.verticalSpacing / 2, pageWidth, listTop - metrics_.verticalSpacing / 2);
+  const auto safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+  renderer.drawLine(safe.x, listTop - metrics_.verticalSpacing / 2, safe.x + safe.width - 1,
+                    listTop - metrics_.verticalSpacing / 2);
 
   uiReady_ = false;
   renderUiApp(app_, uiTarget_);

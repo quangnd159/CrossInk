@@ -24,7 +24,7 @@ class I18nTest(unittest.TestCase):
             r"(?:hh|ll|[hljztL])?[diuoxXfFeEgGaAcsp%]"
         )
         path = re.compile(
-            r"/\.crosspoint/(?:languages(?:/fonts)?|hyphenation)|"
+            r"/\.crossink/(?:languages(?:/fonts)?|hyphenation)|"
             r"/crossink-support\.json|\.bak|crash_report\.txt|firmware\.bin|/Read\b|\.bin\b"
         )
         for file in sorted(directory.glob("*.yaml")):
@@ -33,6 +33,11 @@ class I18nTest(unittest.TestCase):
                 if not key.startswith("STR_"):
                     continue
                 with self.subTest(language=file.stem, key=key):
+                    # A key added in English shows in English until a community
+                    # language translates it (docs/languages.md). Chinese ships
+                    # translated in this fork, so it must be complete.
+                    if file.stem != "chinese-simplified" and key not in data:
+                        continue
                     self.assertIn(key, data)
                     self.assertTrue(data[key].strip())
                     if specifier.findall(source):
@@ -86,7 +91,7 @@ class I18nTest(unittest.TestCase):
 
     def test_all_firmware_strings(self):
         languages, names, keys, translations, inherited = gen_i18n.load_translations(str(ROOT / "lib/I18n/translations"))
-        self.assertFalse(any(inherited))
+        self.assertFalse(inherited[languages.index("ZH")])
         self.check_runtime(languages, names, keys, translations)
 
     def test_large_blobs_and_english_fallback(self):

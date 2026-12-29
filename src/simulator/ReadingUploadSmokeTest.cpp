@@ -14,12 +14,15 @@
 
 #include "ClippingStore.h"
 #include "CrossPointSettings.h"
+#include "activities/home/BookActions.h"
 #include "activities/reader/BookReadingStats.h"
 #include "activities/reader/EpubReaderUtils.h"
 #include "activities/reader/GlobalReadingStats.h"
+#include "clippings/ClippingIdentity.h"
 #include "network/ClippingsUpload.h"
 #include "network/ReadingSyncUpload.h"
 #include "util/FolderBookIterator.h"
+#include "util/StatsStorage.h"
 
 namespace {
 void require(bool ok, const char* what) {
@@ -204,7 +207,7 @@ bool prepareReadingUploadSmokeTest() {
       ClippingStore::readForUpload("/read/first.epub", 0, saved, quote, done) && !done && saved.timestamp >= 946684800U,
       "new clipping uses calendar time");
   char id[17];
-  require(ClippingsUpload::identity(1752300000, "hello", id) && std::strcmp(id, "00dd471ed33eb756") == 0,
+  require(clippingSyncIdentity(1752300000, "hello", id) && std::strcmp(id, "00dd471ed33eb756") == 0,
           "SHA256 server identity vector");
   // Persisted history is independent of whether a saved position can be mapped.
   if (const char* variant = std::getenv("CROSSINK_READING_TEST_PROGRESS_VARIANT")) {
@@ -215,6 +218,9 @@ bool prepareReadingUploadSmokeTest() {
         require(EpubReaderUtils::saveProgress(epub, 0, 2, std::strcmp(variant, "zero") == 0 ? 0 : 2),
                 "unusable saved page count fixture");
       } else if (std::strcmp(variant, "legacy4") == 0) {
+        const std::string backup = primary + ".bak";
+        if (Storage.exists(backup.c_str()))
+          require(Storage.remove(backup.c_str()), "remove recoverable progress backup");
         auto file = Storage.open(primary.c_str(), O_WRONLY | O_TRUNC);
         const uint8_t data[4] = {0, 0, 2, 0};
         require(file && file.write(data, sizeof(data)) == sizeof(data), "legacy progress fixture");
@@ -225,15 +231,25 @@ bool prepareReadingUploadSmokeTest() {
       }
     }
   }
+  if (const char* status = std::getenv("CROSSINK_READING_TEST_MANUAL_STATUS")) {
+    KOREADER_STORE.setSyncClippings(false);
+    SETTINGS.moveFinishedToReadFolder = false;
+    bool completed = false;
+    require(BookActions::toggleBookCompleted("/read/first.epub", "Fixture", completed) && completed, "mark finished");
+    if (std::strcmp(status, "unfinished") == 0)
+      require(BookActions::toggleBookCompleted("/read/first.epub", "Fixture", completed) && !completed,
+              "mark unfinished");
+  }
   if (std::getenv("CROSSINK_READING_TEST_NO_STATS")) {
     for (const auto* path : {"/read/first.epub", "/read/sub/second.EPUB"}) {
       Epub epub(path, "/.crosspoint");
       require(BookReadingStats::remove(epub.getCachePath()), "remove stats fixture");
     }
-    Storage.remove("/.crosspoint/global_stats.bin");
-    Storage.remove("/.crosspoint/global_stats.bin.bak");
+    Storage.remove(StatsStorage::localPath("/.crosspoint/global_stats.bin").c_str());
+    Storage.remove((StatsStorage::localPath("/.crosspoint/global_stats.bin") + ".bak").c_str());
   }
   if (std::getenv("CROSSINK_READING_TEST_TRACKING_DISABLED")) SETTINGS.trackReadingStats = 0;
+  if (std::getenv("CROSSINK_READING_TEST_STATS_OFF")) KOREADER_STORE.setSyncStats(false);
   if (std::getenv("CROSSINK_READING_TEST_EMPTY_FOLDER")) {
     for (const auto* path : {"/read/first.epub", "/read/sub/second.EPUB", "/read/unread.epub"})
       require(Storage.remove(path), "empty folder fixture");

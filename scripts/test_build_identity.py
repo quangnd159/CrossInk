@@ -5,6 +5,7 @@ import unittest
 import os
 import re
 import subprocess
+import tempfile
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,8 +25,50 @@ class Env(dict):
     def AddBuildMiddleware(self, callback, pattern): self.middleware.append((callback, pattern))
 
 class BuildIdentityTest(unittest.TestCase):
+    def test_default_firmware_version(self):
+        with tempfile.TemporaryDirectory() as project:
+            root = Path(project)
+            (root / "platformio.ini").write_text("[crossink]\nversion = 1.0.0\n")
+            (root / "platformio.local.ini").write_text("[crossink]\nversion = 1.1.0\n")
+            for release, rc, expected in (("", "", "1.1.0"),
+                                          ("v1.2.0", "", "1.2.0"),
+                                          ("v1.2.0", "abc1234", "1.1.0-abc1234-RC")):
+                with self.subTest(release=release, rc=rc), patch.dict(os.environ, {
+                    "CROSSINK_RELEASE_VERSION": release, "CROSSINK_RC_HASH": rc,
+                }):
+                    self.assertEqual(MODULE["get_hardware_version"](project, "default"), expected)
+
+    def test_asset_download_channel_overrides_version(self):
+        versions = ("", "RC", "1.6.1", "1.6.1-x4-pro", "1.6.1-abc1234-RC",
+                    "2.0.0-local-development+abc1234", "2.0.0-RC-local-development+abc1234")
+        for channel in (None, "rc", "stable"):
+            with self.subTest(channel=channel):
+                source = '#include "AssetDownloadService.h"\n'
+                for version in versions:
+                    rc = channel == "rc" if channel is not None else version.endswith("-RC")
+                    expected = "Rc" if rc else "Stable"
+                    source += (f'static_assert(AssetDownloadService::channelForVersion("{version}") '
+                               f'== AssetCatalog::Channel::{expected});\n')
+                command = ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                           "-I", str(ROOT / "src/network"), "-I", str(ROOT / "lib/AssetCatalog"),
+                           "-x", "c++", "-fsyntax-only", "-"]
+                if channel is not None:
+                    command.append(f'-DASSET_DOWNLOAD_CHANNEL="{channel}"')
+                subprocess.run(command, input=source, text=True, check=True, capture_output=True)
+
+    def test_asset_download_channel_rejects_invalid_override(self):
+        for channel in ("", "RC", "beta"):
+            with self.subTest(channel=channel):
+                result = subprocess.run(
+                    ["c++", "-std=c++17", "-I", str(ROOT / "src/network"),
+                     "-I", str(ROOT / "lib/AssetCatalog"),
+                     f'-DASSET_DOWNLOAD_CHANNEL="{channel}"', "-x", "c++", "-fsyntax-only", "-"],
+                    input='#include "AssetDownloadService.h"\n', text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('ASSET_DOWNLOAD_CHANNEL must be "rc" or "stable"', result.stderr)
+
     def test_download_endpoint_is_explicit_and_validated(self):
-        base = "https://crossink-languages.s3.us-east-1.amazonaws.com/testing/abc/"
+        base = "https://assets.example.invalid/testing/abc/"
         function = MODULE["inject_download_endpoints"]
         env = Env()
         with patch.dict(os.environ, {"CROSSINK_ASSET_BASE_URL": base}, clear=True):
@@ -89,7 +132,7 @@ class BuildIdentityTest(unittest.TestCase):
         globals_ = function.__globals__
         previous = globals_["get_git_short_sha"]
         self.addCleanup(globals_.__setitem__, "get_git_short_sha", previous)
-        for name in ("default", "sticky", "x4-pro", "x4-classic", "debug", "sticky-debug", "x4-pro-debug", "test", "gh_release_rc", "x4-pro-simulator"):
+        for name in ("default", "sticky", "x4-pro", "x4-classic", "eego_a4", "eego_a4-debug", "debug", "sticky-debug", "x4-pro-debug", "test", "gh_release_rc", "x4-pro-simulator"):
             captures = []
             for sha in ("abc1234", "def5678"):
                 globals_["get_git_short_sha"] = lambda _: sha

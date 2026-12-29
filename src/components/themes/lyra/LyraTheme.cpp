@@ -43,6 +43,7 @@ int mainMenuIconYOffset(const UIIcon icon) {
       return -6;
     case UIIcon::Folder:
       return -4;
+    case UIIcon::BookmarkIcon:
     case UIIcon::Recent:
       return -3;
     case UIIcon::Transfer:
@@ -52,6 +53,7 @@ int mainMenuIconYOffset(const UIIcon icon) {
     case UIIcon::Library:
       return -4;
     case UIIcon::Opds:
+    case UIIcon::Plugins:
       return -4;
     default:
       return 0;
@@ -77,6 +79,8 @@ const freeink::Icon* LyraTheme::iconForName(UIIcon icon, uint32_t size) {
         return &icon_landmark_24;
       case UIIcon::Opds:
         return &icon_lyra_library_24;
+      case UIIcon::Plugins:
+        return &icon_puzzle_24;
       default:
         return nullptr;
     }
@@ -88,6 +92,8 @@ const freeink::Icon* LyraTheme::iconForName(UIIcon icon, uint32_t size) {
         return &icon_folder_32;
       case UIIcon::Book:
         return &icon_book_marked_32;
+      case UIIcon::BookmarkIcon:
+        return &icon_bookmark_32;
       case UIIcon::Recent:
         return &icon_history_32;
       case UIIcon::Settings:
@@ -98,6 +104,8 @@ const freeink::Icon* LyraTheme::iconForName(UIIcon icon, uint32_t size) {
         return &icon_landmark_32;
       case UIIcon::Opds:
         return &icon_lyra_library_32;
+      case UIIcon::Plugins:
+        return &icon_puzzle_32;
       case UIIcon::Wifi:
         return &icon_wifi_32;
       case UIIcon::Hotspot:
@@ -399,9 +407,7 @@ void LyraTheme::drawButtonHints(GfxRenderer& renderer, const char* btn1, const c
       renderer.drawRoundedRect(x, pageHeight - buttonY, buttonWidth, buttonHeight, 1, cornerRadius, true, true, false,
                                false, true);
     } else if (labels[i] != nullptr) {
-      // Clear the previous full-sized hint before drawing the inactive marker.
-      // Dictionary chaining can otherwise leave its old label visible.
-      renderer.fillRect(x, pageHeight - buttonY, buttonWidth, buttonHeight, false);
+      // The caller restores the background when hints change; only cover the small marker.
       const int smallButtonY = pageHeight - smallButtonHeight - UITheme::getButtonHintsBottomInset(renderer);
       renderer.fillRoundedRect(x, smallButtonY, buttonWidth, smallButtonHeight, cornerRadius, Color::White);
       renderer.drawRoundedRect(x, smallButtonY, buttonWidth, smallButtonHeight, 1, cornerRadius, true, true, false,
@@ -454,11 +460,9 @@ void LyraTheme::drawSideButtonHints(const GfxRenderer& renderer, const char* top
   } else {
     // X4 layout: Both buttons stacked on right side
     const auto insets = renderer.getViewableInsets().rotated(static_cast<unsigned>(renderer.getOrientation()));
-    const int stackTop = renderer.hasCustomViewableInsets()
-                             ? std::clamp(topHintButtonY, static_cast<int>(insets.edges[0]),
-                                          std::max(static_cast<int>(insets.edges[0]),
-                                                   renderer.getScreenHeight() - insets.edges[2] - 2 * buttonHeight - 5))
-                             : topHintButtonY;
+    const int stackTop = std::clamp(topHintButtonY, static_cast<int>(insets.edges[0]),
+                                    std::max(static_cast<int>(insets.edges[0]),
+                                             renderer.getScreenHeight() - insets.edges[2] - 2 * buttonHeight - 5));
     const char* labels[] = {topBtn, bottomBtn};
     const int x = UITheme::getHintSafeX(renderer, screenWidth - buttonWidth, buttonWidth);
 
@@ -500,7 +504,7 @@ void LyraTheme::drawRecentBookCover(GfxRenderer& renderer, Rect rect, const std:
   // Draw cover image as background if available (inside the box)
   // Only load from SD on first render, then use stored buffer
   if (hasContinueReading) {
-    TouchRegistry::getInstance().add(Rect{LyraMetrics::values.contentSidePadding, tileY, tileWidth,
+    TouchRegistry::getInstance().add(Rect{rect.x + LyraMetrics::values.contentSidePadding, tileY, tileWidth,
                                           LyraMetrics::values.homeCoverHeight + 2 * hPaddingInSelection},
                                      0, TouchRegistry::Cover);
 
@@ -508,7 +512,7 @@ void LyraTheme::drawRecentBookCover(GfxRenderer& renderer, Rect rect, const std:
     if (!coverRendered) {
       std::string coverPath = book.coverBmpPath;
       bool hasCover = true;
-      int tileX = LyraMetrics::values.contentSidePadding;
+      int tileX = rect.x + LyraMetrics::values.contentSidePadding;
       if (coverPath.empty()) {
         hasCover = false;
       } else {
@@ -547,7 +551,7 @@ void LyraTheme::drawRecentBookCover(GfxRenderer& renderer, Rect rect, const std:
 
     bool bookSelected = (selectorIndex == 0);
 
-    int tileX = LyraMetrics::values.contentSidePadding;
+    int tileX = rect.x + LyraMetrics::values.contentSidePadding;
     int textWidth = tileWidth - 2 * hPaddingInSelection - LyraMetrics::values.verticalSpacing - coverWidth;
 
     if (bookSelected) {
@@ -637,14 +641,14 @@ void LyraTheme::drawButtonMenu(GfxRenderer& renderer, Rect rect, int buttonCount
   const auto& menuMetrics = UITheme::getInstance().getMetrics();
 
   constexpr int maxVisibleItems = 7;
-  const int pageItems = maxVisibleItems;
+  const int rowStep = menuMetrics.menuRowHeight + menuMetrics.menuSpacing;
+  const int pageItems = std::clamp((rect.height + menuMetrics.menuSpacing) / rowStep, 1, maxVisibleItems);
   const int totalPages = (buttonCount + pageItems - 1) / pageItems;
 
   if (totalPages > 1) {
-    const int scrollAreaHeight =
-        maxVisibleItems * (menuMetrics.menuRowHeight + menuMetrics.menuSpacing) - menuMetrics.menuSpacing;
+    const int scrollAreaHeight = pageItems * rowStep - menuMetrics.menuSpacing;
     const int scrollBarHeight = (scrollAreaHeight * pageItems) / buttonCount;
-    const int currentPage = selectedIndex / pageItems;
+    const int currentPage = std::max(0, selectedIndex) / pageItems;
     const int scrollBarY = rect.y + ((scrollAreaHeight - scrollBarHeight) * currentPage) / (totalPages - 1);
     const int scrollBarX = rect.x + rect.width - LyraMetrics::values.scrollBarRightOffset;
     renderer.drawLine(scrollBarX, rect.y, scrollBarX, rect.y + scrollAreaHeight, true);
@@ -652,7 +656,7 @@ void LyraTheme::drawButtonMenu(GfxRenderer& renderer, Rect rect, int buttonCount
                       scrollBarHeight, true);
   }
 
-  const int pageStartIndex = (selectedIndex / pageItems) * pageItems;
+  const int pageStartIndex = (std::max(0, selectedIndex) / pageItems) * pageItems;
 
   for (int i = pageStartIndex; i < buttonCount && i < pageStartIndex + pageItems; ++i) {
     const int displayIndex = i - pageStartIndex;
@@ -679,28 +683,11 @@ void LyraTheme::drawButtonMenu(GfxRenderer& renderer, Rect rect, int buttonCount
     const int textY = tileRect.y + (menuMetrics.menuRowHeight - lineHeight) / 2;
 
     if (rowIcon != nullptr) {
-      UIIcon icon = rowIcon(i);
-      if (icon == UIIcon::BookmarkIcon) {
-        // Draw a small bookmark ribbon icon to match the status bar ribbon.
-        const int ribbonWidth = 16;
-        const int ribbonHeight = 22;
-        const int notchSize = 6;
-        // Center the ribbon horizontally within the mainMenuIconSize box
-        const int iconX = textX + (mainMenuIconSize - ribbonWidth) / 2;
-        const int iconY = textY + 4;
-        const int centerX = iconX + ribbonWidth / 2;
-
-        const int polyX[5] = {iconX, iconX + ribbonWidth, iconX + ribbonWidth, centerX, iconX};
-        const int polyY[5] = {iconY, iconY, iconY + ribbonHeight, iconY + ribbonHeight - notchSize,
-                              iconY + ribbonHeight};
-        renderer.fillPolygon(polyX, polyY, 5, true);
+      const UIIcon icon = rowIcon(i);
+      const freeink::Icon* iconBitmap = iconForName(icon, mainMenuIconSize);
+      if (iconBitmap != nullptr) {
+        drawLucideIcon(renderer, *iconBitmap, textX, textY + 3 + mainMenuIconYOffset(icon));
         textX += mainMenuIconSize + hPaddingInSelection + 2;
-      } else {
-        const freeink::Icon* iconBitmap = iconForName(icon, mainMenuIconSize);
-        if (iconBitmap != nullptr) {
-          drawLucideIcon(renderer, *iconBitmap, textX, textY + 3 + mainMenuIconYOffset(icon));
-          textX += mainMenuIconSize + hPaddingInSelection + 2;
-        }
       }
     }
 

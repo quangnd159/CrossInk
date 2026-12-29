@@ -120,6 +120,13 @@ class DictIndex {
   static bool lookupExact(const char* headword, DictEntry& out, uint8_t dictMask = DICT_ALL, bool needDefinition = true,
                           uint8_t posMask = 0);
 
+  // Which of the first `count` prefixes of `text` are headwords, in one pass. ends[i] is the byte
+  // length of the prefix of i + 1 characters (at most 8 of them). Bit i of the result is set for
+  // each headword and priority[i] receives its highest priority, exactly as one lookupExact() per
+  // prefix would report. Headwords that share a prefix are adjacent in the index, so the scan
+  // stops at the first length no headword starts with instead of probing every length.
+  static uint8_t matchPrefixes(const char* text, const uint8_t* ends, int count, uint8_t* priority);
+
   // Look up in a specific index/dat file pair. Collects ALL entries with
   // the same headword (scanning adjacent records) and merges definitions
   // (unless needDefinition=false; see lookupExact). posMask: see lookupExact.
@@ -131,16 +138,25 @@ class DictIndex {
   // heavy operations right after a lookup session (e.g. horizontal re-pagination needs one
   // contiguous 32KB block for the zip inflate dictionary) fail if this memory lingers. The next
   // lookup transparently rebuilds everything (~0.5s).
-  // True when the most recent lookup found matching records but dropped one or more purely
-  // because the heap could not hold them (see the guard in lookupInFile). Lets a caller free
-  // memory and retry instead of presenting the empty result to the reader as "no definition".
-  // Reading the flag clears it.
-  static bool consumeHeapLimited();
-
   static void releaseCaches();
+
+  // True when a lookup since the last call could not be completed: the heap could not hold a
+  // matching record, or an installed dictionary could not be opened or read. Lets a caller report
+  // an error instead of "no definition". Reading the flag clears it.
+  static bool consumeLookupFailed();
+
+  // End a lookup session when another is likely before the dictionary files can change (the same
+  // book stays open). Closes the files and frees internal RAM like releaseCaches(), but keeps the
+  // resolved paths, titles, known-absent dictionaries and, on PSRAM devices, the index tiers.
+  static void suspend();
 
   // Diagnostic: logs and resets the running lookupExact()/record-cache counters. Call with a
   // label (e.g. "buildSelectableGlyphs") right after a scan to see the real call volume instead
   // of guessing. Temporary instrumentation for the Word Lookup slowness investigation.
   static void logAndResetStats(const char* label);
+
+ private:
+  // matchPrefixes() for one file pair; prefixes whose bit is set in `skip` are already answered.
+  static uint8_t matchPrefixesInFile(const char* idxPath, const char* text, const uint8_t* ends, int count,
+                                     uint8_t skip, uint8_t* priority, uint8_t dictBit);
 };

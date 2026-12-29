@@ -5,6 +5,7 @@
 #include <I18n.h>
 #include <Logging.h>
 #include <Memory.h>
+#include <SyncLog.h>
 #include <WiFi.h>
 #include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
@@ -30,6 +31,7 @@
 #include "activities/ActivityManager.h"
 #include "activities/home/RecentBookProgress.h"
 #include "activities/network/WifiSelectionActivity.h"
+#include "components/ProgressSyncComparison.h"
 #include "components/TouchActionButtons.h"
 #include "components/TouchHeaderBackButton.h"
 #include "components/UITheme.h"
@@ -38,139 +40,11 @@
 #include "network/ReadingSyncUpload.h"
 #include "network/WifiUtils.h"
 #include "sync/BookSyncFile.h"
+#include "sync/PreparedProgress.h"
 #include "sync/SyncParked.h"
 #include "sync/SyncPending.h"
 
 namespace {
-constexpr int RESULT_NON_TOUCH_ACTION_HEIGHT = 40;
-constexpr int RESULT_NON_TOUCH_ACTION_GAP = 8;
-constexpr int RESULT_CARD_PADDING = 12;
-constexpr int RESULT_CARD_ROW_GAP = 6;
-constexpr int RESULT_CARD_BAR_HEIGHT = 10;
-constexpr int RESULT_BADGE_PADDING_X = 6;
-
-// Progress in tenths of a percent, matching the card's "%.1f%%" label so the "Ahead" badge never
-// disagrees with the numbers shown on screen.
-long displayedTenths(const float percentage) { return std::lround(percentage * 1000.0f); }
-
-// Apply/Upload buttons are pinned above the button hints (or the bottom edge on touch devices) so the
-// progress cards can use the space above them. Rendering and hit testing share this layout.
-TouchActionButtons::Layout resultActionLayout(const GfxRenderer& renderer, const Rect& screen,
-                                              const ThemeMetrics& metrics, const bool hasTouch,
-                                              const uint8_t buttonCount = 2) {
-  const int buttonHeight = hasTouch ? TouchActionButtons::kDefaultHeight : RESULT_NON_TOUCH_ACTION_HEIGHT;
-  const int buttonGap = hasTouch ? TouchActionButtons::kDefaultGap : RESULT_NON_TOUCH_ACTION_GAP;
-  const int reservedBottom =
-      hasTouch ? metrics.verticalSpacing : UITheme::getButtonHintsReserve(renderer) + metrics.verticalSpacing;
-  if (buttonCount == 3 && screen.width > screen.height) {
-    // Landscape places the progress cards side by side, leaving room for two rows:
-    // the two progress choices share the first row and Skip book takes the second.
-    const int totalHeight = buttonHeight * 2 + buttonGap;
-    TouchActionButtons::Layout layout;
-    layout.container =
-        Rect{screen.x + metrics.contentSidePadding, screen.y + screen.height - reservedBottom - totalHeight,
-             std::max(1, screen.width - metrics.contentSidePadding * 2), totalHeight};
-    layout.count = 3;
-    const Rect& area = layout.container;
-    const int half = std::max(1, (area.width - buttonGap) / 2);
-    layout.buttons[0] = Rect{area.x, area.y, half, buttonHeight};
-    layout.buttons[1] = Rect{area.x + area.width - half, area.y, half, buttonHeight};
-    layout.buttons[2] = Rect{area.x, area.y + buttonHeight + buttonGap, area.width, buttonHeight};
-    return layout;
-  }
-  const int totalHeight = buttonHeight * buttonCount + buttonGap * (buttonCount - 1);
-  const Rect container{screen.x + metrics.contentSidePadding, screen.y + screen.height - reservedBottom - totalHeight,
-                       std::max(1, screen.width - metrics.contentSidePadding * 2), totalHeight};
-  return TouchActionButtons::vertical(container, buttonCount, buttonHeight, buttonGap);
-}
-
-struct ProgressCard {
-  const char* title;
-  const char* source;  // Optional, e.g. the remote device name.
-  const char* pageText;
-  const char* chapter;
-  float percentage;  // 0.0 - 1.0
-  bool ahead;
-};
-
-int progressCardHeight(const GfxRenderer& renderer) {
-  return RESULT_CARD_PADDING * 2 + renderer.getLineHeight(UI_10_FONT_ID) + RESULT_CARD_ROW_GAP +
-         renderer.getLineHeight(UI_12_FONT_ID) + RESULT_CARD_ROW_GAP + RESULT_CARD_BAR_HEIGHT + RESULT_CARD_ROW_GAP +
-         renderer.getLineHeight(UI_10_FONT_ID);
-}
-
-// Draws text so its baseline lines up with a larger font drawn at rowY.
-void drawTextOnBaseline(const GfxRenderer& renderer, const int fontId, const int x, const int rowY, const int rowFontId,
-                        const char* text, const bool black = true,
-                        const EpdFontFamily::Style style = EpdFontFamily::REGULAR) {
-  const int y = rowY + renderer.getFontAscenderSize(rowFontId) - renderer.getFontAscenderSize(fontId);
-  renderer.drawText(fontId, x, y, text, black, style);
-}
-
-// Card layout:
-//   Title  source                  [Ahead]
-//   42.5%                        Page 3/12
-//   [=========                          ]
-//   Chapter name...
-void drawProgressCard(const GfxRenderer& renderer, const Rect& card, const ProgressCard& info) {
-  renderer.drawRect(card.x, card.y, card.width, card.height, true);
-
-  const int x = card.x + RESULT_CARD_PADDING;
-  const int innerWidth = std::max(1, card.width - RESULT_CARD_PADDING * 2);
-  const int right = x + innerWidth;
-  const int smallGap = RESULT_CARD_ROW_GAP * 2;
-  int y = card.y + RESULT_CARD_PADDING;
-
-  // Row 1: title, optional source, optional "Ahead" badge.
-  const int titleLineHeight = renderer.getLineHeight(UI_10_FONT_ID);
-  int titleRight = right;
-  if (info.ahead) {
-    const char* badge = tr(STR_SYNC_AHEAD);
-    const int badgeWidth = renderer.getTextWidth(SMALL_FONT_ID, badge) + RESULT_BADGE_PADDING_X * 2;
-    const int badgeX = right - badgeWidth;
-    renderer.fillRect(badgeX, y, badgeWidth, titleLineHeight, true);
-    const int badgeTextY = y + (titleLineHeight - renderer.getLineHeight(SMALL_FONT_ID)) / 2;
-    renderer.drawText(SMALL_FONT_ID, badgeX + RESULT_BADGE_PADDING_X, badgeTextY, badge, false);
-    titleRight = badgeX - smallGap;
-  }
-  const std::string title =
-      renderer.truncatedText(UI_10_FONT_ID, info.title, std::max(1, titleRight - x), EpdFontFamily::BOLD);
-  renderer.drawText(UI_10_FONT_ID, x, y, title.c_str(), true, EpdFontFamily::BOLD);
-  if (info.source != nullptr && info.source[0] != '\0') {
-    const int sourceX = x + renderer.getTextWidth(UI_10_FONT_ID, title.c_str(), EpdFontFamily::BOLD) + smallGap;
-    if (titleRight - sourceX > 0) {
-      const std::string source = renderer.truncatedText(SMALL_FONT_ID, info.source, titleRight - sourceX);
-      drawTextOnBaseline(renderer, SMALL_FONT_ID, sourceX, y, UI_10_FONT_ID, source.c_str());
-    }
-  }
-  y += titleLineHeight + RESULT_CARD_ROW_GAP;
-
-  // Row 2: large percentage with the page position right-aligned on the same baseline.
-  char percentStr[16];
-  snprintf(percentStr, sizeof(percentStr), "%.1f%%", info.percentage * 100);
-  renderer.drawText(UI_12_FONT_ID, x, y, percentStr, true, EpdFontFamily::BOLD);
-  const int percentRight = x + renderer.getTextWidth(UI_12_FONT_ID, percentStr, EpdFontFamily::BOLD) + smallGap;
-  if (right - percentRight > 0) {
-    const std::string page = renderer.truncatedText(UI_10_FONT_ID, info.pageText, right - percentRight);
-    const int pageX = right - renderer.getTextWidth(UI_10_FONT_ID, page.c_str());
-    drawTextOnBaseline(renderer, UI_10_FONT_ID, pageX, y, UI_12_FONT_ID, page.c_str());
-  }
-  y += renderer.getLineHeight(UI_12_FONT_ID) + RESULT_CARD_ROW_GAP;
-
-  // Row 3: progress bar.
-  renderer.drawRect(x, y, innerWidth, RESULT_CARD_BAR_HEIGHT, true);
-  const float clamped = std::min(1.0f, std::max(0.0f, info.percentage));
-  const int fillWidth = static_cast<int>((innerWidth - 4) * clamped);
-  if (fillWidth > 0) {
-    renderer.fillRect(x + 2, y + 2, fillWidth, RESULT_CARD_BAR_HEIGHT - 4, true);
-  }
-  y += RESULT_CARD_BAR_HEIGHT + RESULT_CARD_ROW_GAP;
-
-  // Row 4: chapter name.
-  const std::string chapter = renderer.truncatedText(UI_10_FONT_ID, info.chapter, innerWidth);
-  renderer.drawText(UI_10_FONT_ID, x, y, chapter.c_str());
-}
-
 TouchActionButtons::Layout bottomActionLayout(const Rect& screen, const ThemeMetrics& metrics,
                                               const uint8_t buttonCount) {
   const int totalHeight =
@@ -214,8 +88,8 @@ void KOReaderSyncActivity::ensureEpubLoaded() {
       return;
     }
     epub->setupCacheDir();
-    // Load metadata only (no CSS needed for progress mapping, don't rebuild if cache is missing).
-    if (!epub->load(false, true, Epub::XLocationLoadMode::Immediate, true)) {
+    // Bulk fallback runs offline and may rebuild metadata missing after a book move.
+    if (!epub->load(folderSync, true, Epub::XLocationLoadMode::Immediate, true)) {
       LOG_ERR("KOSync", "Failed to load epub for progress mapping");
       epub.reset();
       return;
@@ -232,12 +106,18 @@ bool KOReaderSyncActivity::ensureLocalProgressLoaded() {
   if (!epub) return false;
 
   EpubReaderUtils::Progress progress;
-  if (EpubReaderUtils::loadProgress(*epub, progress, "KOSync")) {
-    currentSpineIndex = progress.spineIndex;
-    currentPage = progress.pageNumber;
-    if (progress.hasPageCount) totalPagesInSpine = std::max(1, progress.pageCount);
+  if (!EpubReaderUtils::loadProgress(*epub, progress, "KOSync") || !progress.hasPageCount || progress.pageCount < 1 ||
+      progress.pageNumber < 0 || progress.pageNumber >= progress.pageCount || progress.spineIndex < 0 ||
+      progress.spineIndex >= epub->getSpineItemsCount()) {
+    LOG_ERR("KOSync", "Saved position is missing, unreadable or outside this EPUB; upload disabled");
+    localProgressDeferred = false;
+    localPositionUnavailable = true;
+    localProgress.valid = false;
+    return false;
   }
-
+  currentSpineIndex = progress.spineIndex;
+  currentPage = progress.pageNumber;
+  totalPagesInSpine = progress.pageCount;
   if (currentSpineIndex < 0 || currentSpineIndex >= epub->getSpineItemsCount()) currentSpineIndex = 0;
   CrossPointPosition localPos = {currentSpineIndex, currentPage, totalPagesInSpine};
   if (progress.hasVisibleTextOffset) {
@@ -275,7 +155,7 @@ void KOReaderSyncActivity::saveProgressAndReturn(const CrossPointPosition& posit
       RenderLock lock(*this);
       state = SYNC_FAILED;
       progressFailed = true;
-      statusMessage = tr(STR_SAVE_PROGRESS_FAILED);
+      statusMessage = tr(STR_SYNC_SD_ERROR);
     }
     requestUpdate(true);
     return;
@@ -304,6 +184,8 @@ void KOReaderSyncActivity::returnToSource() {
     activityManager.goToFileBrowser(resume.fileBrowserPath);
   } else if (resume.origin == PendingOverlayOrigin::Library && resume.valid()) {
     activityManager.goToLibrary();
+  } else if (epubPath.empty()) {
+    activityManager.goHome();
   } else {
     activityManager.goToReader(epubPath, false, false, true);
   }
@@ -444,7 +326,8 @@ void KOReaderSyncActivity::onWifiSelectionComplete(const bool success) {
 CrossPointPosition KOReaderSyncActivity::mapRemotePosition(const std::shared_ptr<Epub>& epub, GfxRenderer& renderer,
                                                            const KOReaderProgress& remote,
                                                            const DocumentMatchMethod method, const int localSpineIndex,
-                                                           const int localSpinePages) {
+                                                           const int localSpinePages,
+                                                           const bool requireSavedCoordinate) {
   const PositionCoordinateSpace remoteCoordinateSpace = method == DocumentMatchMethod::FILENAME
                                                             ? PositionCoordinateSpace::SourceDocument
                                                             : PositionCoordinateSpace::CurrentDocument;
@@ -466,6 +349,14 @@ CrossPointPosition KOReaderSyncActivity::mapRemotePosition(const std::shared_ptr
     remotePosition = ProgressMapper::toCrossPoint(epub, koPos, localSpineIndex, localSpinePages, remoteCoordinateSpace);
   }
   if (!remotePosition.valid) return remotePosition;
+  if (requireSavedCoordinate && !usedRichPosition && !remotePosition.hasVisibleTextOffset) {
+    // Without a local record there is no real page-count hint. A percentage
+    // alone would turn an arbitrary remote location into page 0/1. Keep the
+    // server record untouched until a text/rich coordinate can be resolved.
+    LOG_ERR("KOSync", "Remote position has no usable recovery coordinate");
+    remotePosition.valid = false;
+    return remotePosition;
+  }
 
   // Refine page using the content-offset LUT first, then structural anchors.
   // A partial cache deliberately returns no page for an offset outside its
@@ -569,7 +460,7 @@ void KOReaderSyncActivity::performSync() {
       RenderLock lock(*this);
       state = SYNC_FAILED;
       progressFailed = true;
-      statusMessage = tr(STR_SYNC_FAILED_MSG);
+      statusMessage = tr(STR_SYNC_COULD_NOT_START);
     }
     requestUpdate(true);
     return;
@@ -589,70 +480,113 @@ void KOReaderSyncActivity::performSync() {
           result, KOReaderSyncClient::lastHttpCode, documentHash.c_str(), remoteProgress.percentage,
           remoteProgress.progress.c_str());
 
-  // Folder sync resolves here with Wi-Fi already active. Single-book sync keeps
-  // only its precomputed pointer through the network request.
-  if (!ensureLocalProgressLoaded()) {
-    LOG_ERR("KOSync", "Failed to reconstruct local progress after network boot");
+  const bool sameAnchor = localProgress.valid && !localProgressDeferred && result == KOReaderSyncClient::OK &&
+                          localProgress.xpath == remoteProgress.progress &&
+                          sameReadingProgress(localProgress.percentage, remoteProgress.percentage);
+  const bool needsMap = result == KOReaderSyncClient::OK && !sameAnchor;
+  const bool suspendWifi = folderSync && (localProgressDeferred || needsMap) && hasActiveStationWifiConnection();
+  if (suspendWifi) wifiOff();
+  {
+    RenderLock lock(*this);
+    // Bulk mapping runs offline. Reuse the framebuffer for the inflater's 32 KB
+    // window even when WiFi teardown has left the heap fragmented.
+    std::optional<GfxRenderer::FrameBufferLoan> loan;
+    if (folderSync) loan.emplace(renderer);
+    localProgress.valid = ensureLocalProgressLoaded();
+    remotePosition.valid = sameAnchor;
+    if ((localProgress.valid || (localPositionUnavailable && !folderSync)) && needsMap) {
+      ensureEpubLoaded();
+      if (epub)
+        remotePosition = mapRemotePosition(epub, renderer, remoteProgress, primaryMatchMethod, currentSpineIndex,
+                                           totalPagesInSpine, localPositionUnavailable);
+    }
+    if (folderSync && epub && KOREADER_STORE.getSendMetadata() && !preparedMetadata) {
+      auto& meta = preparedMetadata.emplace();
+      meta.filename = epubPath.substr(epubPath.find_last_of('/') + 1);
+      meta.title = epub->getTitle();
+      meta.authors = epub->getAuthor();
+      meta.loadExtended(*epub);
+    }
+  }
+  if (folderSync) requestUpdate(true);
+  if (suspendWifi) {
+    auto wifi = makeUniqueNoThrow<WifiSelectionActivity>(renderer, mappedInput, true, true);
+    if (!wifi) {
+      exitBatch();
+      return;
+    }
+    startActivityForResult(std::move(wifi), [this, result](const ActivityResult& selected) {
+      if (selected.isCancelled || !hasActiveStationWifiConnection()) {
+        exitBatch();
+        return;
+      }
+      WiFi.setSleep(false);
+      finishComparison(result);
+    });
+    return;
+  }
+  finishComparison(result);
+}
+
+bool KOReaderSyncActivity::sameReadingProgress(float reader, float server) {
+  return std::fabs(reader - server) <= 0.001f;  // 0.1 percentage points
+}
+
+void KOReaderSyncActivity::finishComparison(const KOReaderSyncClient::Error result) {
+  if (!folderSync && localPositionUnavailable && result == KOReaderSyncClient::OK && remotePosition.valid) {
+    // Recovery is explicitly download-only, even when smart sync is enabled.
+    RenderLock lock(*this);
+    state = SHOWING_RESULT;
+    selectedOption = 0;
+    requestUpdate(true);
+    return;
+  }
+  bool completed = false;
+  if (!folderSync && localPositionUnavailable && result == KOReaderSyncClient::NOT_FOUND &&
+      (ReadingSyncUpload::hasSyncableExtras(epubPath, &completed) || ReadingSyncUpload::canSyncClippings())) {
+    if (!uploadExtras()) return;
+    if (extrasResult.syncedAny() || (extrasResult.stats == StatsUploadClient::Result::Skipped &&
+                                     extrasResult.clippings == StatsUploadClient::Result::Skipped)) {
+      RenderLock lock(*this);
+      syncSucceeded = true;
+      state = SYNC_COMPLETE;
+      statusMessage = completed && extrasResult.stats == StatsUploadClient::Result::Ok
+                          ? tr(STR_SYNC_COMPLETION_UPLOADED)
+                          : tr(STR_DONE);
+      if (smartSyncEnabled()) markAutoReturn();
+      requestUpdate(true);
+      return;
+    }
+  }
+  if (!localProgress.valid || (result == KOReaderSyncClient::OK && !remotePosition.valid) ||
+      (result != KOReaderSyncClient::OK && result != KOReaderSyncClient::NOT_FOUND)) {
     {
       RenderLock lock(*this);
       state = SYNC_FAILED;
       progressFailed = true;
-      statusMessage = localProgress.needsReoptimization ? tr(STR_SYNC_REOPTIMIZE_REQUIRED) : tr(STR_SYNC_FAILED_MSG);
+      if (result != KOReaderSyncClient::OK && result != KOReaderSyncClient::NOT_FOUND) {
+        statusMessage = KOReaderSyncClient::errorString(result);
+      } else if (localProgress.needsReoptimization) {
+        statusMessage = tr(STR_SYNC_REOPTIMIZE_REQUIRED);
+      } else if (!localProgress.valid) {
+        statusMessage = tr(STR_SYNC_LOCAL_POSITION_UNAVAILABLE);
+      } else {
+        statusMessage = tr(STR_SYNC_REMOTE_POSITION_UNAVAILABLE);
+      }
     }
     requestUpdate(true);
     return;
   }
-
   if (result == KOReaderSyncClient::NOT_FOUND) {
-    // Nothing to conflict with, so neither sync behavior asks.
-    LOG_DBG("KOSync", "No remote progress found; uploading local %.6f", localProgress.percentage);
     performUpload();
     return;
   }
-
-  if (result != KOReaderSyncClient::OK) {
-    {
-      RenderLock lock(*this);
-      state = SYNC_FAILED;
-      progressFailed = true;
-      statusMessage = KOReaderSyncClient::errorString(result);
-    }
-    requestUpdate(true);
-    return;
-  }
-
-  ensureEpubLoaded();
-  if (!epub) {
-    {
-      RenderLock lock(*this);
-      state = SYNC_FAILED;
-      progressFailed = true;
-      statusMessage = tr(STR_SYNC_FAILED_MSG);
-    }
-    requestUpdate(true);
-    return;
-  }
-
-  remotePosition =
-      mapRemotePosition(epub, renderer, remoteProgress, primaryMatchMethod, currentSpineIndex, totalPagesInSpine);
-  if (!remotePosition.valid) {
-    {
-      RenderLock lock(*this);
-      state = SYNC_FAILED;
-      progressFailed = true;
-      statusMessage = tr(STR_SYNC_REOPTIMIZE_REQUIRED);
-    }
-    requestUpdate(true);
-    return;
-  }
-
-  static constexpr float SAME_PROGRESS_EPSILON = 0.001f;  // 0.1 percentage points
   const float delta = localProgress.percentage - remoteProgress.percentage;
   LOG_DBG("KOSync", "Sync decision: doc=%s local=%.6f remote=%.6f delta=%.6f remoteXpath=%s mapped=%d/%d",
           documentHash.c_str(), localProgress.percentage, remoteProgress.percentage, delta,
           remoteProgress.progress.c_str(), remotePosition.spineIndex, remotePosition.pageNumber);
   // Matching positions are not a conflict: neither sync behavior asks.
-  if (std::fabs(delta) <= SAME_PROGRESS_EPSILON) {
+  if (sameReadingProgress(localProgress.percentage, remoteProgress.percentage)) {
     completeAlreadySynced();
     return;
   }
@@ -685,6 +619,15 @@ void KOReaderSyncActivity::performSync() {
 }
 
 void KOReaderSyncActivity::performUpload() {
+  if (!localProgress.valid || localPositionUnavailable) {
+    LOG_ERR("KOSync", "Refusing to upload without a validated saved position");
+    RenderLock lock(*this);
+    state = SYNC_FAILED;
+    progressFailed = true;
+    statusMessage = tr(STR_SYNC_LOCAL_POSITION_UNAVAILABLE);
+    requestUpdate(true);
+    return;
+  }
   if (batchExitRequested()) {
     exitBatch();
     return;
@@ -701,7 +644,7 @@ void KOReaderSyncActivity::performUpload() {
       RenderLock lock(*this);
       state = SYNC_FAILED;
       progressFailed = true;
-      statusMessage = tr(STR_SYNC_FAILED_MSG);
+      statusMessage = tr(STR_SYNC_COULD_NOT_START);
     }
     requestUpdate(true);
     return;
@@ -711,55 +654,61 @@ void KOReaderSyncActivity::performUpload() {
     epub.reset();
   }
 
-  // localProgress was pre-computed in EpubReaderActivity before the Epub was released.
-  KOReaderProgress progress;
-  progress.document = documentHash;
-  progress.progress = localProgress.xpath;
-  progress.percentage = localProgress.percentage;
-  progress.device = SETTINGS.getEffectiveDeviceName();
+  KOReaderSyncClient::Error result;
+  {
+    // localProgress was pre-computed before the Epub was released.
+    KOReaderProgress progress;
+    progress.document = documentHash;
+    progress.progress = localProgress.xpath;
+    progress.percentage = localProgress.percentage;
+    progress.device = SETTINGS.getEffectiveDeviceName();
 
-  // Rich CrossPoint position for the default CrossPoint sync server (lossless
-  // CrossPoint<->CrossPoint sync). The HTTP client also enforces this boundary
-  // before serializing the extension.
-  if (KOREADER_STORE.supportsRichProgress()) {
-    KOReaderRichPosition pos;
-    const float pct = localProgress.percentage < 0.0f   ? 0.0f
-                      : localProgress.percentage > 1.0f ? 1.0f
-                                                        : localProgress.percentage;
-    pos.pctQ = static_cast<uint32_t>(pct * 1000000.0f + 0.5f);
-    pos.spineIndex = static_cast<uint16_t>(currentSpineIndex);
-    pos.pageNumber = static_cast<uint16_t>(currentPage);
-    pos.totalPages = static_cast<uint16_t>(totalPagesInSpine > 0 ? totalPagesInSpine : 1);
-    pos.paragraphIndex = currentParagraphIndex;
-    pos.xpath = localProgress.xpath;
-    progress.position = std::move(pos);
-  }
-
-  // Optionally include document metadata (KOReader PR #15306)
-  if (KOREADER_STORE.getSendMetadata()) {
-    // The Epub is released before the sync network calls and is only reloaded on the
-    // remote-progress path (performSync). When uploading without remote progress the
-    // Epub is still null, so reload it here and guard the title/author reads to avoid
-    // dereferencing a null Epub. Filename is derived from the path and is always safe.
-    ensureEpubLoaded();
-    KOReaderMetadata meta;
-    const auto lastSlash = epubPath.rfind('/');
-    meta.filename = (lastSlash != std::string::npos) ? epubPath.substr(lastSlash + 1) : epubPath;
-    if (epub) {
-      meta.title = epub->getTitle();
-      meta.authors = epub->getAuthor();
-      meta.loadExtended(*epub);
-    } else {
-      LOG_ERR("KOSync", "Epub unavailable for metadata; sending filename only");
+    // Rich CrossPoint position for the default CrossPoint sync server (lossless
+    // CrossPoint<->CrossPoint sync). The HTTP client also enforces this boundary
+    // before serializing the extension.
+    if (KOREADER_STORE.supportsRichProgress()) {
+      KOReaderRichPosition pos;
+      const float pct = localProgress.percentage < 0.0f   ? 0.0f
+                        : localProgress.percentage > 1.0f ? 1.0f
+                                                          : localProgress.percentage;
+      pos.pctQ = static_cast<uint32_t>(pct * 1000000.0f + 0.5f);
+      pos.spineIndex = static_cast<uint16_t>(currentSpineIndex);
+      pos.pageNumber = static_cast<uint16_t>(currentPage);
+      pos.totalPages = static_cast<uint16_t>(totalPagesInSpine > 0 ? totalPagesInSpine : 1);
+      pos.paragraphIndex = currentParagraphIndex;
+      pos.xpath = localProgress.xpath;
+      progress.position = std::move(pos);
     }
-    progress.metadata = std::move(meta);
-  }
 
-  // Release the Epub before the network call so the TLS handshake has enough free heap
-  // (consistent with the release-before-sync pattern in performSync); nothing below needs it.
-  epub.reset();
+    // Optionally include document metadata (KOReader PR #15306)
+    if (KOREADER_STORE.getSendMetadata() && preparedMetadata) {
+      progress.metadata = std::move(preparedMetadata);
+    } else if (KOREADER_STORE.getSendMetadata()) {
+      // The Epub is released before the sync network calls and is only reloaded on the
+      // remote-progress path (performSync). When uploading without remote progress the
+      // Epub is still null, so reload it here and guard the title/author reads to avoid
+      // dereferencing a null Epub. Filename is derived from the path and is always safe.
+      ensureEpubLoaded();
+      KOReaderMetadata meta;
+      const auto lastSlash = epubPath.rfind('/');
+      meta.filename = (lastSlash != std::string::npos) ? epubPath.substr(lastSlash + 1) : epubPath;
+      if (epub) {
+        meta.title = epub->getTitle();
+        meta.authors = epub->getAuthor();
+        meta.loadExtended(*epub);
+      } else {
+        LOG_ERR("KOSync", "Epub unavailable for metadata; sending filename only");
+      }
+      progress.metadata = std::move(meta);
+    }
 
-  const auto result = KOReaderSyncClient::updateProgress(progress);
+    // Release the Epub before the network call so the TLS handshake has enough free heap
+    // (consistent with the release-before-sync pattern in performSync); nothing below needs it.
+    epub.reset();
+
+    result = KOReaderSyncClient::updateProgress(progress);
+  }  // Destroy all payload strings before stats/clipping work below.
+  preparedMetadata.reset();
 
   if (result == KOReaderSyncClient::OK) {
     progressSucceeded = true;
@@ -818,9 +767,16 @@ void KOReaderSyncActivity::drawExtrasResults(const Rect textArea, int y, const b
     if (!extrasAttempted) return;
   }
   // Folder runs report overall stats once in their own summary, not per book.
-  if (includeGlobalStats) drawRow(tr(STR_ALL_TIME_STATS), ReadingSyncUpload::statusLabel(globalStatsResult, false));
-  drawRow(tr(STR_READING_STATS), ReadingSyncUpload::statusLabel(extrasResult.stats, false));
-  drawRow(tr(STR_CLIPPINGS), ReadingSyncUpload::statusLabel(extrasResult.clippings, true));
+  if (includeGlobalStats) {
+    char status[128];
+    drawRow(tr(STR_ALL_TIME_STATS), ReadingSyncUpload::globalStatusLabel(status, sizeof(status), globalStatsResult,
+                                                                         globalStatsFailedStep, globalStatsHttpCode));
+  }
+  char detail[128];
+  drawRow(tr(STR_READING_STATS), ReadingSyncUpload::statusLabel(detail, sizeof(detail), extrasResult.stats, false,
+                                                                extrasResult.statsHttpCode));
+  drawRow(tr(STR_CLIPPINGS), ReadingSyncUpload::statusLabel(detail, sizeof(detail), extrasResult.clippings, true,
+                                                            extrasResult.clippingsHttpCode));
 }
 
 bool KOReaderSyncActivity::uploadExtras() {
@@ -841,14 +797,41 @@ bool KOReaderSyncActivity::uploadExtras() {
   if (requestUpdateAndWait() != RequestUpdateResult::Rendered) {
     LOG_ERR("KOSync", "Cannot render extras upload screen");
   }
-  if (includeGlobalStats && KOREADER_STORE.getSyncStats()) globalStatsResult = ReadingSyncUpload::globalStats();
-  extrasResult = ReadingSyncUpload::extras(epubPath, documentHash);
+  if (includeGlobalStats && KOREADER_STORE.getSyncStats()) {
+    ReadingSyncUpload::GlobalStatsStep failedStep = ReadingSyncUpload::GlobalStatsStep::None;
+    const auto result = ReadingSyncUpload::globalStats(&failedStep);
+    RenderLock lock(*this);
+    globalStatsResult = result;
+    globalStatsHttpCode = StatsUploadClient::lastHttpCode;
+    globalStatsFailedStep = failedStep;
+  }
+  extrasResult = ReadingSyncUpload::extras(
+      epubPath, documentHash,
+      [](void* context) {
+        auto& self = *static_cast<KOReaderSyncActivity*>(context);
+        self.mappedInput.update();
+        return self.mappedInput.isPressed(MappedInputManager::Button::Back) ||
+               self.mappedInput.wasPressed(MappedInputManager::Button::Back) ||
+               TouchHeaderBackButton::wasTapped(self.mappedInput, self.renderer);
+      },
+      this);
+  if (extrasResult.clippings == StatsUploadClient::Result::Cancelled) {
+    exitBatch();
+    return false;
+  }
   if (!StatsUploadClient::failed(globalStatsResult) && extrasResult.success()) return true;
   if (!folderSync) wifiOff();
   {
     RenderLock lock(*this);
     state = SYNC_FAILED;
-    statusMessage.clear();  // the heading and result rows say what failed
+    char detail[128];
+    const bool statsFailed = StatsUploadClient::failed(extrasResult.stats);
+    statusMessage = StatsUploadClient::formatResult(
+        detail, sizeof(detail), statsFailed ? extrasResult.stats : extrasResult.clippings,
+        statsFailed ? extrasResult.statsHttpCode : extrasResult.clippingsHttpCode);
+    if (StatsUploadClient::failed(globalStatsResult))
+      statusMessage = ReadingSyncUpload::globalStatusLabel(detail, sizeof(detail), globalStatsResult,
+                                                           globalStatsFailedStep, globalStatsHttpCode);
   }
   requestUpdate(true);
   return false;
@@ -872,7 +855,16 @@ void KOReaderSyncActivity::onEnter() {
     if (hasReaderOrientation) ReaderUtils::applyOrientation(renderer, readerOrientation);
     // Zero means no reader override; valid orientations are encoded one-based.
     const uint32_t orientationPayload = hasReaderOrientation ? static_cast<uint32_t>(readerOrientation) + 1 : 0;
-    silentRestartToNetwork(NetworkBootTarget::KOREADER_SYNC, orientationPayload);
+    if (!silentRestartToNetwork(NetworkBootTarget::KOREADER_SYNC, orientationPayload)) {
+      // This handoff has no book object/path of its own. Keep Back functional
+      // after the checked restart refuses to discard a dirty filesystem.
+      epubPath = APP_STATE.openEpubPath;
+      RenderLock lock(*this);
+      state = SYNC_FAILED;
+      progressFailed = true;
+      statusMessage = tr(STR_SYNC_SD_ERROR);
+      requestUpdate(true);
+    }
     return;
   }
 
@@ -888,6 +880,18 @@ void KOReaderSyncActivity::onEnter() {
   }
   ReaderUtils::applyOrientation(renderer, syncOrientation);
   lockInitialConfirmRelease = mappedInput.isPressed(MappedInputManager::Button::Confirm);
+  if (folderSync) {
+    KOReaderProgress prepared;
+    PreparedProgress::Saved saved;
+    if (ReadingSyncUpload::loadPreparedProgress(epubPath, prepared, &saved)) {
+      localProgress = {std::move(prepared.progress), prepared.percentage, true, false};
+      currentSpineIndex = saved.spine;
+      currentPage = saved.page;
+      totalPagesInSpine = saved.pages;
+      preparedMetadata = std::move(prepared.metadata);
+      localProgressDeferred = false;
+    }
+  }
 
   if (!localProgressDeferred && !localProgress.valid) {
     LOG_ERR("KOSync", "Source position map unavailable; re-optimize the EPUB before filename-based sync");
@@ -922,7 +926,7 @@ void KOReaderSyncActivity::onEnter() {
         RenderLock lock(*this);
         state = SYNC_FAILED;
         progressFailed = true;
-        statusMessage = tr(STR_SYNC_FAILED_MSG);
+        statusMessage = tr(STR_SYNC_COULD_NOT_START);
       }
       requestUpdate(true);
       return;
@@ -930,13 +934,14 @@ void KOReaderSyncActivity::onEnter() {
     LOG_INF("KOSync", "local mapping before WiFi free=%u maxAlloc=%u", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
     const bool loaded = ensureLocalProgressLoaded();
     epub.reset();
-    if (!loaded) {
+    if (!loaded && !localPositionUnavailable) {
       LOG_ERR("KOSync", "Cannot resolve saved position before WiFi");
       {
         RenderLock lock(*this);
         state = SYNC_FAILED;
         progressFailed = true;
-        statusMessage = localProgress.needsReoptimization ? tr(STR_SYNC_REOPTIMIZE_REQUIRED) : tr(STR_SYNC_FAILED_MSG);
+        statusMessage = localProgress.needsReoptimization ? tr(STR_SYNC_REOPTIMIZE_REQUIRED)
+                                                          : tr(STR_SYNC_LOCAL_POSITION_UNAVAILABLE);
       }
       requestUpdate(true);
       return;
@@ -976,9 +981,14 @@ void KOReaderSyncActivity::onExit() {
   }
   Activity::onExit();
 
+  const bool returnToHome = !folderSync && APP_STATE.pendingOverlayResume.returnsToHomeAfterBookSync();
+  if (returnToHome) {
+    APP_STATE.pendingOverlayResume.clear();
+    if (!APP_STATE.saveToFile()) LOG_ERR("KOSync", "Could not clear Home sync return");
+  }
   if (wifiActivated && !folderSync) {
     wifiOff();
-    if (APP_STATE.pendingOverlayResume.returnsToBookList()) {
+    if (returnToHome || APP_STATE.pendingOverlayResume.returnsToBookList()) {
       silentRestart();
     } else {
       silentRestartToReader(true);
@@ -1055,31 +1065,21 @@ void KOReaderSyncActivity::render(RenderLock&&) {
     char localPageStr[48];
     snprintf(localPageStr, sizeof(localPageStr), tr(STR_SYNC_PAGE_TOTAL_FORMAT), currentPage + 1, totalPagesInSpine);
 
-    const long remoteTenths = displayedTenths(remoteProgress.percentage);
-    const long localTenths = displayedTenths(localProgress.percentage);
-    const ProgressCard cards[] = {
+    const long remoteTenths = ProgressSyncComparison::displayedTenths(remoteProgress.percentage);
+    const long localTenths = ProgressSyncComparison::displayedTenths(localProgress.percentage);
+    const ProgressSyncComparison::Card cards[] = {
         {tr(STR_SYNC_REMOTE_TITLE), remoteProgress.device.c_str(), remotePageStr, remoteChapter.c_str(),
-         remoteProgress.percentage, remoteTenths > localTenths},
-        {tr(STR_STATS_THIS_DEVICE_SCREEN), nullptr, localPageStr, localChapter.c_str(), localProgress.percentage,
-         localTenths > remoteTenths},
+         remoteProgress.percentage, localProgress.valid && remoteTenths > localTenths},
+        {tr(STR_STATS_THIS_DEVICE_SCREEN), nullptr, localProgress.valid ? localPageStr : "",
+         localProgress.valid ? localChapter.c_str() : "", localProgress.percentage,
+         localProgress.valid && localTenths > remoteTenths, localProgress.valid},
     };
 
-    // Stack the cards in portrait; place them side by side in landscape where height is scarce.
-    const int contentX = screen.x + metrics.contentSidePadding;
-    const int contentWidth = std::max(1, screen.width - metrics.contentSidePadding * 2);
-    const int cardHeight = progressCardHeight(renderer);
-    const int cardGap = metrics.verticalSpacing;
-    if (screen.width > screen.height) {
-      const int cardWidth = std::max(1, (contentWidth - cardGap) / 2);
-      drawProgressCard(renderer, Rect{contentX, top, cardWidth, cardHeight}, cards[0]);
-      drawProgressCard(renderer, Rect{contentX + contentWidth - cardWidth, top, cardWidth, cardHeight}, cards[1]);
-    } else {
-      drawProgressCard(renderer, Rect{contentX, top, contentWidth, cardHeight}, cards[0]);
-      drawProgressCard(renderer, Rect{contentX, top + cardHeight + cardGap, contentWidth, cardHeight}, cards[1]);
-    }
+    ProgressSyncComparison::drawCards(renderer, screen, metrics, top, cards[0], cards[1]);
 
-    const auto actions = resultActionLayout(renderer, screen, metrics, hasTouch, folderSync ? 3 : 2);
-    const char* actionLabels[] = {tr(STR_APPLY_REMOTE), tr(STR_UPLOAD_LOCAL), tr(STR_SKIP_BOOK)};
+    const auto actions = ProgressSyncComparison::actionLayout(renderer, screen, metrics, hasTouch, folderSync ? 3 : 2);
+    const char* actionLabels[] = {tr(STR_APPLY_REMOTE), localProgress.valid ? tr(STR_UPLOAD_LOCAL) : tr(STR_CANCEL),
+                                  tr(STR_SKIP_BOOK)};
     TouchActionButtons::draw(renderer, actions, actionLabels, selectedOption, selectedOption, UI_10_FONT_ID);
 
     // Bottom button hints. In a bulk sync Back leaves the whole sync, not this book.
@@ -1094,9 +1094,11 @@ void KOReaderSyncActivity::render(RenderLock&&) {
     top = screen.width > screen.height
               ? TouchHeaderBackButton::contentTop(renderer, mappedInput, screen.y) + metrics.verticalSpacing
               : screen.y + screen.height / 3;
-    top += UITheme::drawCenteredWrappedText(renderer, textArea, UI_10_FONT_ID, top,
-                                            state == UPLOAD_COMPLETE ? tr(STR_UPLOAD_SUCCESS) : tr(STR_ALREADY_SYNCED),
-                                            2, true, EpdFontFamily::BOLD, 4) +
+    const char* heading = state == UPLOAD_COMPLETE ? tr(STR_UPLOAD_SUCCESS)
+                          : progressSucceeded      ? tr(STR_ALREADY_SYNCED)
+                                                   : statusMessage.c_str();
+    top += UITheme::drawCenteredWrappedText(renderer, textArea, UI_10_FONT_ID, top, heading, 2, true,
+                                            EpdFontFamily::BOLD, 4) +
            24;
     // Same per-data lines as the failure and bulk result screens.
     drawExtrasResults(textArea, top);
@@ -1115,23 +1117,27 @@ void KOReaderSyncActivity::render(RenderLock&&) {
     const bool statsFailed = extrasAttempted && (StatsUploadClient::failed(extrasResult.stats) ||
                                                  StatsUploadClient::failed(globalStatsResult));
     const bool clippingsFailed = extrasAttempted && StatsUploadClient::failed(extrasResult.clippings);
-    top += UITheme::drawCenteredWrappedText(
-               renderer, textArea, UI_10_FONT_ID, top,
-               ReadingSyncUpload::failureHeading(progressFailed, statsFailed, clippingsFailed), 2, true,
-               EpdFontFamily::BOLD, 4) +
+    const char* resultHeading = progressSucceeded
+                                    ? tr(STR_NEARBY_POSITION_SYNCED)
+                                    : ReadingSyncUpload::failureHeading(progressFailed, statsFailed, clippingsFailed);
+    top += UITheme::drawCenteredWrappedText(renderer, textArea, UI_10_FONT_ID, top, resultHeading, 2, true,
+                                            EpdFontFamily::BOLD, 4) +
            8;
     const std::string book = bookTitle.empty() ? ReadingSyncUpload::displayName(epubPath) : bookTitle;
     top += UITheme::drawCenteredWrappedText(renderer, textArea, UI_10_FONT_ID, top, book.c_str(), 2, true,
                                             EpdFontFamily::REGULAR, 4) +
            16;
-    // The reason, e.g. "Sync server returned HTTP 500".
-    if (!statusMessage.empty()) {
+    // A progress error still matters if stats or clippings were synced separately.
+    const bool showReason = !statusMessage.empty() && (progressFailed || !extrasAttempted);
+    if (showReason) {
       top += UITheme::drawCenteredWrappedText(renderer, textArea, UI_10_FONT_ID, top, statusMessage.c_str(), 3, true,
                                               EpdFontFamily::REGULAR, 4) +
              16;
     }
-    top += 8;
-    drawExtrasResults(textArea, top, true);
+    top += UITheme::drawCenteredWrappedText(renderer, textArea, UI_10_FONT_ID, top, SyncLog::PATH, 1, true,
+                                            EpdFontFamily::REGULAR, 4) +
+           8;
+    if (extrasAttempted) drawExtrasResults(textArea, top, !progressSucceeded && !showReason);
     if (folderSync && mappedInput.hasTouchHardware()) {
       const auto actions = bottomActionLayout(screen, metrics, 1);
       const char* labels[] = {tr(STR_SKIP_BOOK)};
@@ -1211,14 +1217,18 @@ void KOReaderSyncActivity::loop() {
       if (selectedOption == 0) {
         saveProgressAndReturn(remotePosition);
       } else if (selectedOption == 1) {
-        performUpload();
+        if (localProgress.valid)
+          performUpload();
+        else
+          returnToSource();
       } else if (selectedOption == 2) {
         skipBook();
       }
     };
 
     {
-      const auto actions = resultActionLayout(renderer, screen, metrics, mappedInput.hasTouchHardware(), optionCount);
+      const auto actions =
+          ProgressSyncComparison::actionLayout(renderer, screen, metrics, mappedInput.hasTouchHardware(), optionCount);
       if (actions.buttons[1].x != actions.buttons[0].x) {
         // The landscape two-row layout is not a single column, so hit-test the tap directly.
         int x = 0, y = 0;

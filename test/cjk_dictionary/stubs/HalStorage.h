@@ -70,7 +70,8 @@ class HalStorage {
     std::filesystem::create_directories(real(p), ec);
     return !ec;
   }
-  bool openFileForRead(const char*, const char* p, HalFile& f) { return f.open(real(p), "rb"); }
+  bool failReads = false;  // an installed file that cannot be opened
+  bool openFileForRead(const char*, const char* p, HalFile& f) { return !failReads && f.open(real(p), "rb"); }
   bool openFileForRead(const char* m, const std::string& p, HalFile& f) { return openFileForRead(m, p.c_str(), f); }
   bool openFileForWrite(const char*, const char* p, HalFile& f) { return f.open(real(p), "wb"); }
   bool openFileForWrite(const char* m, const std::string& p, HalFile& f) { return openFileForWrite(m, p.c_str(), f); }

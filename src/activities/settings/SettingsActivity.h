@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "CrossPointSettings.h"
+#include "FilenameFontSystem.h"
 #include "activities/Activity.h"
 #include "components/MenuNavigationNote.h"
 #include "components/OptionPopup.h"
@@ -25,8 +26,12 @@ enum class SettingAction {
   CustomiseStatusBar,
   DisplayStatusBar,
   ScreenCalibration,
+#if FREEINK_DEVICE_EEGO_A4
+  EegoDisplayCalibration,
+#endif
   KOReaderSync,
   OPDSBrowser,
+  Plugins,
   DisplaySleepScreen,
   DisplayFrontlight,
   ReaderFontOptions,
@@ -42,7 +47,9 @@ enum class SettingAction {
   ControlsEdgeGestures,
   ReleaseNotes,
   About,
+  PrepareBooksCharging,
   SystemDevice,
+  SystemAdvanced,
   SystemFilesCache,
   SystemReadingStats,
   SystemGlobalStats,
@@ -173,7 +180,7 @@ struct SettingInfo {
     return s;
   }
 
-  static SettingInfo String(StrId nameId, char* ptr, size_t maxLen, const char* key = nullptr,
+  static SettingInfo String(StrId nameId, const char* ptr, size_t maxLen, const char* key = nullptr,
                             StrId category = StrId::STR_NONE_OPT) {
     SettingInfo s;
     s.nameId = nameId;
@@ -233,6 +240,10 @@ inline bool settingShowsNavigationCaret(const SettingInfo& setting) {
 
 class SettingsActivity final : public Activity {
 #ifdef SIMULATOR
+  friend struct ScreenCalibrationSmokeTest;
+  friend struct ReaderDrawerLayoutSmokeTest;
+#endif
+#ifdef SIMULATOR
   friend struct AssetDownloadSmokeTest;
 #endif
  public:
@@ -263,6 +274,7 @@ class SettingsActivity final : public Activity {
   std::vector<SettingInfo> controlsEdgeGestureSettings;
   std::vector<SettingInfo> systemSettings;
   std::vector<SettingInfo> systemDeviceSettings;
+  std::vector<SettingInfo> systemAdvancedSettings;
   std::vector<SettingInfo> systemFilesCacheSettings;
   std::vector<SettingInfo> fileBrowserSettings;
   std::vector<SettingInfo> systemReadingStatsSettings;
@@ -277,6 +289,7 @@ class SettingsActivity final : public Activity {
   // The frontlight drawer pushes Settings over an active reader. Closing that
   // instance must pop back to the panel instead of replacing the reader with Home.
   bool returnToParentOnClose = false;
+  bool touchscreenRecovery = false;
   View view = View::Root;
   // Settings can be created over a landscape reader. Its teardown resets the
   // renderer before this activity enters, so retain the requested layout.
@@ -287,6 +300,9 @@ class SettingsActivity final : public Activity {
   SettingAction parentSubmenu = SettingAction::None;
 
   OptionPopup optionPopup;
+#if FREEINK_DEVICE_EEGO_A4
+  bool eegoDisplayCalibrationPending = false;
+#endif
   HeapObject<I18n::Catalog> languageCatalog;
   I18n::Option pendingLanguage;
   bool languageDownloadsOpen = false;
@@ -299,7 +315,7 @@ class SettingsActivity final : public Activity {
   mutable char languageDownloadLabel[256] = {};
   char languageRuntimeNote[96] = {};
 #if CROSSINK_SCALABLE_FONTS
-  std::vector<std::string> filenameFontNames;
+  std::vector<FilenameFontSystem::Family> filenameFontNames;
   char pendingFilenameFont[64] = {};
   bool filenameFontSelectionPending = false;
 #endif
@@ -363,12 +379,14 @@ class SettingsActivity final : public Activity {
   bool handleHomeGesture() override;
   // Opens System > Device with the Download Languages popup once the activity enters.
   void openLanguageDownloadsOnEnter() { openLanguageDownloadsPending = true; }
+  void enableTouchscreenRecovery() { touchscreenRecovery = true; }
 #ifdef SIMULATOR
+  void simulatorOpenFrontButtons();
   int simulatorCategoryIndex() const { return selectedCategoryIndex; }
   int simulatorSelectedIndex() const { return selectedSettingIndex; }
-#if CROSSINK_SCALABLE_FONTS
-  const std::vector<std::string>& simulatorFilenameFontNames() const { return filenameFontNames; }
   bool simulatorOptionPopupActive() const { return optionPopup.isActive(); }
+#if CROSSINK_SCALABLE_FONTS
+  const std::vector<FilenameFontSystem::Family>& simulatorFilenameFontNames() const { return filenameFontNames; }
 #endif
   freeink::ui::Rect simulatorSafeRect() const { return app.device().safeRect(); }
   SettingAction simulatorActiveSubmenu() const { return activeSubmenu; }

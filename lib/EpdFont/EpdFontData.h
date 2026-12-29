@@ -3,6 +3,7 @@
 
 #pragma once
 #include <cstdint>
+#include <string>
 
 /// Font metrics use "fixed-point 4" (4 fractional bits, i.e. 1/16-pixel
 /// resolution).  Both the 12.4 glyph advances (uint16_t) and the 4.4 kern
@@ -22,6 +23,10 @@ constexpr int32_t HALF = 1 << (FRAC_BITS - 1);  // 8, added before shift for rou
 
 /// Convert an integer pixel value to 12.4 fixed-point.
 constexpr int32_t fromPixel(int px) { return static_cast<int32_t>(px) << FRAC_BITS; }
+
+/// Discard the two low bits of a 26.6 value, leaving four fractional bits.
+/// This preserves the final pixel snap when combining advances with fp4 kerning.
+constexpr int32_t truncate26_6_to_4(int32_t fp) { return fp >> 2; }
 
 /// Snap a fixed-point value to the nearest integer pixel.
 constexpr int toPixel(int32_t fp) { return static_cast<int>((fp + HALF) >> FRAC_BITS); }
@@ -138,6 +143,38 @@ typedef struct {
   uint32_t dataOffset;  ///< Pointer into EpdFont->bitmap (or within-group offset for compressed fonts)
 } EpdGlyph;
 
+// Firmware-generated faces only. SD fonts and scalable callbacks retain EpdGlyph.
+// Reader offsets are relative to a compressed group. One-bit UI faces
+// address the whole bitmap and need wider offsets and advances.
+template <bool Reader>
+struct __attribute__((packed)) PackedBuiltinGlyph {
+  unsigned width : 6;
+  unsigned height : 6;
+  unsigned advanceX : (Reader ? 10 : 11);
+  int left : (Reader ? 5 : 6);
+  unsigned biasedTop : 6;
+  unsigned dataOffset : (Reader ? 15 : 21);
+
+  constexpr PackedBuiltinGlyph(unsigned w, unsigned h, unsigned advance, int x, int y, unsigned offset)
+      : width(w), height(h), advanceX(advance), left(x), biasedTop(y + 8), dataOffset(offset) {}
+
+  EpdGlyph decode() const {
+    constexpr unsigned perByte = Reader ? 4 : 8;
+    const auto length = static_cast<uint16_t>((width * height + perByte - 1) / perByte);
+    return {static_cast<uint8_t>(width),
+            static_cast<uint8_t>(height),
+            static_cast<uint16_t>(advanceX),
+            static_cast<int16_t>(left),
+            static_cast<int16_t>(int(biasedTop) - 8),
+            length,
+            dataOffset};
+  }
+};
+using EpdBuiltinGlyph = PackedBuiltinGlyph<true>;
+using EpdUiGlyph = PackedBuiltinGlyph<false>;
+static_assert(sizeof(EpdBuiltinGlyph) == 6);
+static_assert(sizeof(EpdUiGlyph) == 7);
+
 /// Compressed font group: a DEFLATE-compressed block of glyph bitmaps
 typedef struct {
   uint32_t compressedOffset;  ///< Byte offset into compressed data array
@@ -239,7 +276,71 @@ typedef struct EpdFontData {
   const void* sizeFamily = nullptr;
   uint8_t pointSize = 0;
 #endif
+  /// Complex-script shaping (ComplexShaper). When non-null, the renderer hands
+  /// it any text containing a complex-script run and draws the ShapingTokens.h
+  /// stream written to `out` instead. Returns false to draw the text unshaped.
+  /// Shares glyphMissCtx. nullptr for fonts without shaping data (all fonts
+  /// zero-init this).
+  bool (*shapeHandler)(void* ctx, const char* utf8, std::string* out) = nullptr;
+  const EpdBuiltinGlyph* builtinGlyphs = nullptr;
+  const EpdUiGlyph* uiGlyphs = nullptr;
+  /// Sorted character list, one entry per glyph, for fonts whose characters are
+  /// too scattered for intervals. When set, intervalCount counts its entries.
+  const uint16_t* codepoints = nullptr;
+  /// Probability table for bitmaps stored in CodedGlyph.h form. dataOffset then
+  /// addresses the coded glyph; dataLength is still the decoded size.
+  const uint8_t* codedBitmapModel = nullptr;
+
+  /// Index of a character in `codepoints`, or -1.
+  int codepointIndex(const uint32_t cp) const {
+    uint32_t first = 0, last = intervalCount;
+    while (first < last) {
+      const uint32_t middle = (first + last) / 2;
+      if (codepoints[middle] < cp)
+        first = middle + 1;
+      else
+        last = middle;
+    }
+    return first < intervalCount && codepoints[first] == cp ? static_cast<int>(first) : -1;
+  }
+
+  // SD caches identify resident glyphs by their original addresses.
+  const EpdGlyph& glyphAt(uint32_t index, EpdGlyph& decoded) const {
+    if (builtinGlyphs) {
+      decoded = builtinGlyphs[index].decode();
+    } else if (uiGlyphs) {
+      decoded = uiGlyphs[index].decode();
+    } else {
+      return glyph[index];
+    }
+    return decoded;
+  }
 } EpdFontData;
+
+constexpr EpdFontData withBuiltinGlyphs(EpdFontData font, const EpdBuiltinGlyph* glyphs) {
+  font.builtinGlyphs = glyphs;
+  return font;
+}
+
+constexpr EpdFontData withBuiltinGlyphs(EpdFontData font, const EpdUiGlyph* glyphs) {
+  font.uiGlyphs = glyphs;
+  return font;
+}
+
+constexpr EpdFontData codedUiFont(const uint8_t* bitmaps, const EpdUiGlyph* glyphs, const uint16_t* codepoints,
+                                  const uint32_t count, const uint8_t* model, const uint8_t advanceY,
+                                  const int ascender, const int descender) {
+  EpdFontData font{};
+  font.bitmap = bitmaps;
+  font.uiGlyphs = glyphs;
+  font.codepoints = codepoints;
+  font.intervalCount = count;
+  font.codedBitmapModel = model;
+  font.advanceY = advanceY;
+  font.ascender = ascender;
+  font.descender = descender;
+  return font;
+}
 
 namespace syntheticGlyph {
 
@@ -256,9 +357,55 @@ constexpr bool isGreekFallback(uint32_t cp) {
   return cp == GREEK_CAPITAL_GAMMA || cp == GREEK_SMALL_EPSILON || cp == GREEK_SMALL_OMEGA;
 }
 constexpr bool isReplacementFallback(uint32_t cp) { return cp == 0xFFFD; }
+// Unicode White_Space plus invisible spacing/join controls that can survive shaping.
+// Line separators are blank here; paragraph/line breaking belongs to the reader parser.
+constexpr bool isZeroWidthSpace(uint32_t cp) {
+  return cp == 0x180E || (cp >= 0x200B && cp <= 0x200F) || (cp >= 0x2060 && cp <= 0x2064) || cp == 0xFEFF;
+}
 constexpr bool isSpaceFallback(uint32_t cp) {
-  return cp == 0x00A0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x202F ||
-         (cp >= 0x2060 && cp <= 0x2063) || cp == 0x205F || cp == 0x3000;
+  return (cp >= 0x0009 && cp <= 0x000D) || cp == 0x0085 || cp == 0x00A0 || cp == 0x1680 ||
+         (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F ||
+         cp == 0x3000 || isZeroWidthSpace(cp);
+}
+
+// Ogham can carry a stemline in fonts that draw one; preserve that native glyph.
+constexpr bool isBlankSpace(uint32_t cp, bool hasNativeGlyph) {
+  return isSpaceFallback(cp) && (cp != 0x1680 || !hasNativeGlyph);
+}
+
+// Font-relative approximations when the face has no blank glyph for a space.
+inline uint16_t spaceAdvanceX(uint32_t cp, uint16_t em, uint16_t space, uint16_t figure = 0, uint16_t punctuation = 0) {
+  if (isZeroWidthSpace(cp)) return 0;
+  if (em == 0) em = fp4::fromPixel(8);
+  if (space == 0) space = (em + 1) / 3;
+  switch (cp) {
+    case 0x2000:  // en quad
+    case 0x2002:  // en space
+      return (em + 1) / 2;
+    case 0x2001:  // em quad
+    case 0x2003:  // em space
+    case 0x3000:  // ideographic space
+      return em;
+    case 0x2004:
+      return (em + 1) / 3;
+    case 0x2005:
+      return (em + 2) / 4;
+    case 0x2006:
+      return (em + 3) / 6;
+    case 0x2007:
+      return figure ? figure : (em + 1) / 2;
+    case 0x2008:
+      return punctuation ? punctuation : space;
+    case 0x2009:  // thin space
+    case 0x202F:  // narrow no-break space
+      return (em + 2) / 5;
+    case 0x200A:
+      return (em + 5) / 10;
+    case 0x205F:
+      return (em * 4 + 9) / 18;
+    default:
+      return space;
+  }
 }
 constexpr uint32_t aliasCodepoint(uint32_t cp) {
   return cp == MODIFIER_LETTER_TURNED_COMMA ? LEFT_SINGLE_QUOTATION_MARK : cp;

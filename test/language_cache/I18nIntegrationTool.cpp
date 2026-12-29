@@ -28,7 +28,9 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 10000; ++i) (void)I18N.get(StrId::STR_SETTINGS_TITLE);
     if (HalStorage::opens != bootOpens || HalFile::reads != bootReads) return 4;
     std::printf("%s|%s|%s|%u\n", I18N.getCode(), I18N.getName(), tr(STR_SETTINGS_TITLE), I18N.isRightToLeft());
+#if defined(CROSSINK_LANGUAGE_BENCHMARK)
     I18N.benchmark();
+#endif
   } else if (std::strcmp(argv[1], "lookup") == 0) {
     if (argc < 5) return 2;
     for (size_t i = 0; i < static_cast<size_t>(StrId::_COUNT); ++i) {
@@ -68,7 +70,12 @@ int main(int argc, char** argv) {
     const char* old = tr(STR_SETTINGS_TITLE);
     const std::string before(old);
     language_cache::Installed installed;
+    const auto beforeSyncs = HalFile::syncs;
     const auto result = I18N.prepare(argv[4], installed);
+    // The SD installation may initialize the cache once, then sync erase,
+    // compiled data, and commit marker. Never flush per translated string.
+    if (std::getenv("CROSSINK_TEST_BATCHED_INSTALL") && HalFile::syncs - beforeSyncs > 4) return 10;
+    if (HalFile::liveFiles) return 11;
     if (result != language_cache::Result::Ok) {
       std::fprintf(stderr, "%s\n", language_cache::resultName(result));
       return 5;

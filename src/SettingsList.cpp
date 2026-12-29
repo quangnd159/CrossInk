@@ -1,52 +1,20 @@
 #include "SettingsList.h"
 
 #include "sync/DocumentMatching.h"
+#include "util/ImageDisplayMode.h"
 
-// Settings are described one at a time instead of living in a process-lifetime
-// vector (upstream CrossPoint #4085). Load and save only need each descriptor
-// briefly, so keeping ~110 entries with their enum lists and callbacks resident
-// cost the C3 about 10 KB of heap for the whole session.
-void forEachBaseSetting(const SettingVisitor visit, void* const context) {
-  const bool supportsTilt = QuickActions::supportsTiltPageTurn();
-  const bool isX3 = gpio.deviceIsX3();
-  auto add = [&](SettingInfo setting) {
-    if (!supportsTilt) {
-      // Without a supported IMU, hide the tilt actions from shortcut options.
-      if (settingKeyIs(setting, "shortPwrBtn") || settingKeyIs(setting, "longPwrBtn")) {
-        removeEnumRawValue(setting, static_cast<uint8_t>(CrossPointSettings::TOGGLE_TILT_PAGE_TURN));
-      } else if (setting.nameId == StrId::STR_LONG_PRESS_MENU_ACTION ||
-                 setting.nameId == StrId::STR_LONG_PRESS_BACK_ACTION) {
-        removeEnumRawValue(setting, static_cast<uint8_t>(CrossPointSettings::LONG_MENU_TOGGLE_TILT_PAGE_TURN));
-      }
-    }
-    if (!isX3 && setting.nameId == StrId::STR_SLEEP_SCREEN) {
-      removeEnumRawValue(setting, static_cast<uint8_t>(CrossPointSettings::MINIMAL_STATS_SLEEP));
-    }
-    // The visitor may move from the descriptor, so decide this first.
-    const bool tiltFollows = supportsTilt && settingKeyIs(setting, "shortPwrBtn");
-    visit(context, setting);
-    if (!tiltFollows) return;
-    // Tilt page turn settings sit right after the short power button action.
-    SettingInfo tilt = SettingInfo::Toggle(StrId::STR_TILT_PAGE_TURN, &CrossPointSettings::tiltPageTurn, "tiltPageTurn",
-                                           StrId::STR_CAT_CONTROLS);
-    visit(context, tilt);
-    SettingInfo direction =
-        SettingInfo::Enum(StrId::STR_TILT_PAGE_TURN_DIRECTION, &CrossPointSettings::tiltPageTurnDirection,
-#if CROSSINK_APP_DEVICE_X4CLASSIC || defined(SIMULATOR_DEVICE_X4_CLASSIC)
-                          // X4 Classic's X-axis has the opposite sign from the original X3 calibration.
-                          // Keep the stored direction, but name its physical motion accurately.
-                          {StrId::STR_TILT_DIRECTION_LEFT_RIGHT_INVERTED, StrId::STR_TILT_DIRECTION_LEFT_RIGHT,
-                           StrId::STR_TILT_DIRECTION_FORWARD_BACK, StrId::STR_TILT_DIRECTION_FORWARD_BACK_INVERTED},
-#else
-                          {StrId::STR_TILT_DIRECTION_LEFT_RIGHT, StrId::STR_TILT_DIRECTION_LEFT_RIGHT_INVERTED,
-                           StrId::STR_TILT_DIRECTION_FORWARD_BACK, StrId::STR_TILT_DIRECTION_FORWARD_BACK_INVERTED},
-#endif
-                          "tiltPageTurnDirection", StrId::STR_CAT_CONTROLS);
-    visit(context, direction);
-  };
-
+// Stream one descriptor at a time for persistence. No process-lifetime catalog,
+// and saving settings never needs a full temporary UI list.
+void forEachBaseSetting(SettingVisitor visitor, void* context) {
+  const auto add = [visitor, context](SettingInfo setting) { visitor(std::move(setting), context); };
   // --- Display ---
-  add(buildSleepScreenSetting());
+  {
+    auto sleepScreen = buildSleepScreenSetting();
+    if (!gpio.deviceIsX3()) {
+      removeEnumRawValue(sleepScreen, static_cast<uint8_t>(CrossPointSettings::MINIMAL_STATS_SLEEP));
+    }
+    add(std::move(sleepScreen));
+  }
   add(SettingInfo::Enum(StrId::STR_SLEEP_COVER_MODE, &CrossPointSettings::sleepScreenCoverMode,
                         {StrId::STR_FIT, StrId::STR_CROP}, "sleepScreenCoverMode", StrId::STR_CAT_DISPLAY));
   add(SettingInfo::Enum(StrId::STR_SLEEP_COVER_FILTER, &CrossPointSettings::sleepScreenCoverFilter,
@@ -68,6 +36,12 @@ void forEachBaseSetting(const SettingVisitor visit, void* const context) {
                               CrossPointSettings::REFRESH_30, CrossPointSettings::REFRESH_NEVER}));
   add(SettingInfo::Toggle(StrId::STR_READER_DARK_MODE, &CrossPointSettings::screenInverted, "screenInverted",
                           StrId::STR_CAT_DISPLAY));
+  add(SettingInfo::Toggle(StrId::STR_DARK_MODE_SCHEDULE, &CrossPointSettings::darkModeScheduleEnabled,
+                          "darkModeScheduleEnabled", StrId::STR_CAT_DISPLAY));
+  add(SettingInfo::Value(StrId::STR_DARK_MODE_ON_AT, &CrossPointSettings::darkModeOnSlot,
+                         {0, DarkModeSchedule::kSlotCount - 1, 1}, "darkModeOnSlot", StrId::STR_CAT_DISPLAY));
+  add(SettingInfo::Value(StrId::STR_DARK_MODE_OFF_AT, &CrossPointSettings::darkModeOffSlot,
+                         {0, DarkModeSchedule::kSlotCount - 1, 1}, "darkModeOffSlot", StrId::STR_CAT_DISPLAY));
   add(SettingInfo::Enum(StrId::STR_UI_THEME, &CrossPointSettings::uiTheme,
                         {StrId::STR_THEME_CLASSIC, StrId::STR_THEME_MINIMAL, StrId::STR_THEME_DASHBOARD,
                          StrId::STR_THEME_LYRA, StrId::STR_THEME_LYRA_EXTENDED, StrId::STR_THEME_LYRA_CAROUSEL,
@@ -149,15 +123,25 @@ void forEachBaseSetting(const SettingVisitor visit, void* const context) {
                           StrId::STR_CAT_READER));
   add(SettingInfo::Toggle(StrId::STR_HYPHENATION, &CrossPointSettings::hyphenationEnabled, "hyphenationEnabled",
                           StrId::STR_CAT_READER));
+  add(SettingInfo::Enum(StrId::STR_RULED_LINES, &CrossPointSettings::ruledLines,
+                        {StrId::STR_OFF, StrId::STR_LIGHT, StrId::STR_MEDIUM, StrId::STR_DARK}, "ruledLines",
+                        StrId::STR_CAT_READER));
+  add(SettingInfo::Enum(StrId::STR_TEXT_DARKNESS, &CrossPointSettings::textDarkness,
+                        {StrId::STR_SENSITIVITY_NORMAL, StrId::STR_DARK, StrId::STR_DARKER}, "textDarkness",
+                        StrId::STR_CAT_READER));
   add(SettingInfo::Toggle(StrId::STR_TEXT_AA, &CrossPointSettings::textAntiAliasing, "textAntiAliasing",
                           StrId::STR_CAT_READER));
-  add(SettingInfo::Enum(StrId::STR_IMAGES, &CrossPointSettings::imageRendering,
-                        {StrId::STR_IMAGES_DISPLAY, StrId::STR_IMAGES_PLACEHOLDER, StrId::STR_IMAGES_SUPPRESS},
-                        "imageRendering", StrId::STR_CAT_READER));
-  add(SettingInfo::Toggle(StrId::STR_IMAGE_GRAYSCALE, &CrossPointSettings::imageGrayscale, "imageGrayscale",
+#if FREEINK_DEVICE_EEGO_A4
+  add(SettingInfo::Toggle(StrId::STR_TWO_TONE_TEXT_AA, &CrossPointSettings::twoToneTextAA, "twoToneTextAA",
                           StrId::STR_CAT_READER));
-  add(SettingInfo::Toggle(StrId::STR_TOUCH_READER_CONTROLS, &CrossPointSettings::touchReaderControls,
-                          "touchReaderControls", StrId::STR_CAT_READER));
+#endif
+  add(SettingInfo::DynamicEnum(
+      StrId::STR_IMAGES,
+      {StrId::STR_IMAGES_DISPLAY, StrId::STR_IMAGES_DISPLAY_BW, StrId::STR_IMAGES_PLACEHOLDER,
+       StrId::STR_IMAGES_SUPPRESS},
+      [] { return ImageDisplayMode::selected(SETTINGS.imageRendering, SETTINGS.imageGrayscale); },
+      [](const uint8_t mode) { ImageDisplayMode::apply(mode, SETTINGS.imageRendering, SETTINGS.imageGrayscale); },
+      "imageRendering", StrId::STR_CAT_READER));
   add(SettingInfo::Toggle(StrId::STR_DISABLE_TOUCHSCREEN, &CrossPointSettings::disableReaderTouchscreen,
                           "disableReaderTouchscreen", StrId::STR_CAT_READER));
   add(SettingInfo::Toggle(StrId::STR_EXTRA_SPACING, &CrossPointSettings::extraParagraphSpacing, "extraParagraphSpacing",
@@ -173,15 +157,29 @@ void forEachBaseSetting(const SettingVisitor visit, void* const context) {
                         StrId::STR_CAT_READER));
 
   // --- Controls ---
+#if CROSSINK_APP_CAP_TOUCH
+  add(SettingInfo::Enum(StrId::STR_WORD_HOLD_ACTION, &CrossPointSettings::wordHoldAction,
+                        {StrId::STR_LOOKUP_SHORT, StrId::STR_CLIP, StrId::STR_ASK}, "wordHoldAction",
+                        StrId::STR_CAT_CONTROLS));
+#endif
   add(SettingInfo::Toggle(StrId::STR_PINCH_FONT_RESIZE, &CrossPointSettings::pinchFontResizeEnabled,
                           "pinchFontResizeEnabled", StrId::STR_CAT_CONTROLS));
   add(SettingInfo::Toggle(StrId::STR_TWO_FINGER_ROTATION, &CrossPointSettings::twoFingerRotationEnabled,
                           "twoFingerRotationEnabled", StrId::STR_CAT_CONTROLS));
   const std::vector<StrId> twoFingerSwipeActions = {
-      StrId::STR_NOT_SET,          StrId::STR_INCREASE_BRIGHTNESS, StrId::STR_DECREASE_BRIGHTNESS,
-      StrId::STR_INCREASE_WARMTH,  StrId::STR_DECREASE_WARMTH,     StrId::STR_NEXT_CHAPTER,
-      StrId::STR_PREVIOUS_CHAPTER, StrId::STR_INCREASE_FONT_SIZE,  StrId::STR_DECREASE_FONT_SIZE,
-      StrId::STR_BACK_HOME,        StrId::STR_HOME_READER,         StrId::STR_SELECT_CHAPTER,
+      StrId::STR_NOT_SET,
+      StrId::STR_INCREASE_BRIGHTNESS,
+      StrId::STR_DECREASE_BRIGHTNESS,
+      StrId::STR_INCREASE_WARMTH,
+      StrId::STR_DECREASE_WARMTH,
+      StrId::STR_NEXT_CHAPTER,
+      StrId::STR_PREVIOUS_CHAPTER,
+      StrId::STR_INCREASE_FONT_SIZE,
+      StrId::STR_DECREASE_FONT_SIZE,
+      StrId::STR_BACK_HOME,
+      StrId::STR_HOME_READER,
+      StrId::STR_SELECT_CHAPTER,
+      StrId::STR_DISABLE_PAGE_TURN_GESTURES,
   };
   const std::vector<uint8_t> twoFingerSwipeActionValues = {
       CrossPointSettings::TWO_FINGER_SWIPE_NOT_SET,
@@ -196,6 +194,7 @@ void forEachBaseSetting(const SettingVisitor visit, void* const context) {
       CrossPointSettings::TWO_FINGER_SWIPE_BACK_HOME,
       CrossPointSettings::TWO_FINGER_SWIPE_HOME_READER,
       CrossPointSettings::TWO_FINGER_SWIPE_SELECT_CHAPTER,
+      CrossPointSettings::TWO_FINGER_SWIPE_TOGGLE_PAGE_TURN_GESTURES,
   };
   add(SettingInfo::Enum(StrId::STR_TWO_FINGER_SWIPE_UP, &CrossPointSettings::twoFingerSwipeUp, twoFingerSwipeActions,
                         "twoFingerSwipeUp", StrId::STR_CAT_CONTROLS)
@@ -236,15 +235,28 @@ void forEachBaseSetting(const SettingVisitor visit, void* const context) {
   add(SettingInfo::Enum(StrId::STR_ORIENTATION_AWARE, &CrossPointSettings::frontButtonOrientationAware,
                         {StrId::STR_NO, StrId::STR_NAV_BUTTONS, StrId::STR_ALL_BUTTONS}, "frontButtonOrientationAware",
                         StrId::STR_CAT_CONTROLS));
-  add(SettingInfo::Enum(StrId::STR_LONG_PRESS_ACTION, &CrossPointSettings::longPressButtonBehavior,
-                        {StrId::STR_OFF, StrId::STR_LONG_PRESS_BEHAVIOR_SKIP, StrId::STR_CHANGE_FONT_SIZE,
-                         StrId::STR_LONG_PRESS_BEHAVIOR_ORIENTATION, StrId::STR_ROTATE_FLIP},
-                        "longPressButtonBehavior", StrId::STR_CAT_CONTROLS)
-          .withEnumRawValues({CrossPointSettings::OFF, CrossPointSettings::CHAPTER_SKIP,
-                              CrossPointSettings::FONT_SIZE_CHANGE, CrossPointSettings::ORIENTATION_CHANGE,
-                              CrossPointSettings::ORIENTATION_FLIP}));
+
   add(buildShortcutSetting(StrId::STR_SHORT_PWR_BTN, &CrossPointSettings::shortPwrBtn, "shortPwrBtn",
                            ShortcutOptionCatalog::PowerButton));
+  // Persist IMU preferences even when the hardware probe fails.
+  add(SettingInfo::Toggle(StrId::STR_TILT_PAGE_TURN, &CrossPointSettings::tiltPageTurn, "tiltPageTurn",
+                          StrId::STR_CAT_CONTROLS));
+  add(SettingInfo::Enum(StrId::STR_TILT_PAGE_TURN_DIRECTION, &CrossPointSettings::tiltPageTurnDirection,
+#if CROSSINK_APP_DEVICE_X4CLASSIC || defined(SIMULATOR_DEVICE_X4_CLASSIC)
+                        // X4 Classic's X-axis has the opposite sign from the original X3 calibration.
+                        // Keep the stored direction, but name its physical motion accurately.
+                        {StrId::STR_TILT_DIRECTION_LEFT_RIGHT_INVERTED, StrId::STR_TILT_DIRECTION_LEFT_RIGHT,
+                         StrId::STR_TILT_DIRECTION_FORWARD_BACK, StrId::STR_TILT_DIRECTION_FORWARD_BACK_INVERTED},
+#else
+                        {StrId::STR_TILT_DIRECTION_LEFT_RIGHT, StrId::STR_TILT_DIRECTION_LEFT_RIGHT_INVERTED,
+                         StrId::STR_TILT_DIRECTION_FORWARD_BACK, StrId::STR_TILT_DIRECTION_FORWARD_BACK_INVERTED},
+#endif
+                        "tiltPageTurnDirection", StrId::STR_CAT_CONTROLS));
+  add(SettingInfo::Enum(StrId::STR_TILT_SENSITIVITY, &CrossPointSettings::tiltSensitivity,
+                        {StrId::STR_SENSITIVITY_LOW, StrId::STR_SENSITIVITY_NORMAL, StrId::STR_SENSITIVITY_HIGH},
+                        "tiltSensitivity", StrId::STR_CAT_CONTROLS));
+  add(SettingInfo::Toggle(StrId::STR_TILT_NEXT_PAGE_ONLY, &CrossPointSettings::tiltNextPageOnly, "tiltNextPageOnly",
+                          StrId::STR_CAT_CONTROLS));
   add(buildShortcutSetting(StrId::STR_LONG_PRESS_ACTION, &CrossPointSettings::longPwrBtn, "longPwrBtn",
                            ShortcutOptionCatalog::PowerButton));
   add(buildShortcutSetting(StrId::STR_POWER_BUTTON_CHORD, &CrossPointSettings::powerChordAction, "powerChordAction",
@@ -260,10 +272,14 @@ void forEachBaseSetting(const SettingVisitor visit, void* const context) {
                                    "homeButtonDoubleTapAction"));
   add(buildHomeButtonActionSetting(StrId::STR_LONG_PRESS_ACTION, &CrossPointSettings::homeButtonLongPressAction,
                                    "homeButtonLongPressAction"));
-  add(buildShortcutSetting(StrId::STR_LONG_PRESS_MENU_ACTION, &CrossPointSettings::longPressMenuAction,
-                           "longPressMenuAction", ShortcutOptionCatalog::LongPress));
+  add(buildSideButtonActionSetting(StrId::STR_LONG_PRESS_LEFT_ACTION, &CrossPointSettings::frontButtonLeftLong,
+                                   "frontButtonLeftLong"));
+  add(buildSideButtonActionSetting(StrId::STR_LONG_PRESS_RIGHT_ACTION, &CrossPointSettings::frontButtonRightLong,
+                                   "frontButtonRightLong"));
   add(buildShortcutSetting(StrId::STR_LONG_PRESS_BACK_ACTION, &CrossPointSettings::longPressBackAction,
                            "longPressBackAction", ShortcutOptionCatalog::LongPress));
+  add(buildShortcutSetting(StrId::STR_LONG_PRESS_MENU_ACTION, &CrossPointSettings::longPressMenuAction,
+                           "longPressMenuAction", ShortcutOptionCatalog::LongPress));
   add(SettingInfo::Toggle(StrId::STR_PWR_BTN_FOOTNOTE_BACK, &CrossPointSettings::pwrBtnFootnoteBack,
                           "pwrBtnFootnoteBack", StrId::STR_CAT_CONTROLS));
   add(SettingInfo::Enum(StrId::STR_NEXT_PAGE, &CrossPointSettings::pageTurnGesture,
@@ -281,7 +297,22 @@ void forEachBaseSetting(const SettingVisitor visit, void* const context) {
                         {StrId::STR_MENU_DIRECTIONAL, StrId::STR_MENU_CLASSIC}, "menuNavigation",
                         StrId::STR_CAT_CONTROLS));
 
+#if FREEINK_DEVICE_PICCO
+  add(SettingInfo::Enum(
+      StrId::STR_SLIDE_SWITCH, &CrossPointSettings::slideSwitchAction,
+      {StrId::STR_FRONTLIGHT, StrId::STR_READER_DARK_MODE, StrId::STR_TOGGLE_TOUCHSCREEN, StrId::STR_TILT_PAGE_TURN},
+      "slideSwitchAction", StrId::STR_CAT_CONTROLS));
+#endif
+
   // --- System ---
+  add(SettingInfo::Toggle(StrId::STR_BATTERY_LOGGING, &CrossPointSettings::batteryLogging, "batteryLogging",
+                          StrId::STR_CAT_SYSTEM));
+  add(SettingInfo::Enum(StrId::STR_WIFI_TRANSMIT_POWER, &CrossPointSettings::wifiTransmitPower,
+                        {StrId::STR_DEFAULT_VALUE, StrId::STR_WIFI_TX_POWER_15, StrId::STR_WIFI_TX_POWER_8_5,
+                         StrId::STR_WIFI_TX_POWER_5, StrId::STR_WIFI_TX_POWER_2},
+                        "wifiTransmitPower", StrId::STR_CAT_SYSTEM)
+          .withEnumRawValues(std::vector<uint8_t>(std::begin(WifiTransmitPower::TRANSMIT_POWER_LEVELS),
+                                                  std::end(WifiTransmitPower::TRANSMIT_POWER_LEVELS))));
   add(SettingInfo::String(StrId::STR_DEVICE_NAME, SETTINGS.deviceName, sizeof(SETTINGS.deviceName), "deviceName",
                           StrId::STR_CAT_SYSTEM));
   add(SettingInfo::Value(
@@ -460,12 +491,8 @@ void forEachBaseSetting(const SettingVisitor visit, void* const context) {
 }
 
 std::vector<SettingInfo> getBaseSettingsList() {
-  std::vector<SettingInfo> v;
-  v.reserve(getBaseSettingsCapacity());
-  forEachBaseSetting(
-      [](void* context, SettingInfo& info) {
-        static_cast<std::vector<SettingInfo>*>(context)->push_back(std::move(info));
-      },
-      &v);
-  return v;
+  std::vector<SettingInfo> settings;
+  settings.reserve(getBaseSettingsCapacity());
+  forEachBaseSetting([&settings](SettingInfo&& setting) { settings.push_back(std::move(setting)); });
+  return settings;
 }
